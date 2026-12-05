@@ -641,3 +641,18 @@ config ARMSSE
     select UNIMP
     select SSE_COUNTER
     select SSE_TIMER
+
+config SPRD_SC8830
+    bool
+    select PTIMER
+
+config J13G
+    bool
+    default y
+    depends on TCG && ARM
+    select A15MPCORE
+    select ARM_GIC
+    select SDHCI
+    select SD
+    select UNIMP
+    select SPRD_SC8830

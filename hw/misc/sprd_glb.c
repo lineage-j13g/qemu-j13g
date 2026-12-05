@@ -1,0 +1,378 @@
+/*
+ * Spreadtrum SC8830 "global" register blocks and the hardware spinlock.
+ *
+ * sprd-regs: a plain read/write register file used for the many clock,
+ * power, pinmux and glue blocks (AON_APB, AP_AHB, AP_APB, PMU, AON/AP clock
+ * generators, MM/GPU glue, efuse, DSI, ...).  Linux only needs them to
+ * remember what was written, plus a handful of read-only status bits
+ * ("PLL locked", "power domain on", chip IDs) which are provided per block
+ * through the "kind" property.  Unknown accesses are logged with
+ * -d unimp so missing status bits are easy to spot.
+ *
+ * sprd-hwspinlock: version 0x100 hardware spinlock as used by
+ * drivers/hwspinlock/sci_hwspinlock.c and mach/arch_lock.h: reading a
+ * token register returns 0 and takes the lock if it was free, non-zero if
+ * it was taken; any write releases it.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "hw/sysbus.h"
+#include "hw/irq.h"
+#include "hw/qdev-properties.h"
+#include "migration/vmstate.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qom/object.h"
+#include "hw/arm/sc8830.h"
+
+OBJECT_DECLARE_SIMPLE_TYPE(SprdRegsState, SPRD_REGS)
+
+typedef struct SprdRegQuirk {
+    const char *kind;
+    uint32_t offset;
+    uint32_t set_on_read;   /* bits forced to 1 on read */
+    uint32_t reset;         /* power-on value */
+    uint32_t self_clear;    /* bits that read back as 0 after a write */
+} SprdRegQuirk;
+
+/*
+ * Status bits and reset values the j13g kernel polls or checks.
+ * Offsets/bits come from arch/arm/mach-sc/include/mach/chip_x30g/__regs_*.h
+ */
+static const SprdRegQuirk sprd_reg_quirks[] = {
+    /*
+     * AON_APB CHIP_ID (@0xfc): the kernel matches SCX35G_ALPHA_TAPOUT
+     * (0x8730b000, mask 0xfffff000) for the scx30g "t-shark" family; 0 would
+     * make it assume the SCX35 alpha tape-out and apply its workarounds.
+     */
+    { "aonapb", 0x00fc, 0, 0x8730b000 },
+    /*
+     * DSI host (Synopsys DWC MIPI-DSI 1.21a, sprdfb/dsi_1_21a):
+     * PHY_STATUS @0xb0 -> PLL locked + all lanes in stop state;
+     * CMD_PKT_STATUS @0x74 -> command/payload FIFOs empty, not busy.
+     */
+    { "dsi",    0x00b0, 0x1fff, 0 },
+    { "dsi",    0x0074, 0x0015, 0 },
+    /*
+     * Synopsys DWC OTG core (drivers/usb/gadget/dwc_otg):
+     * GSNPSID @0x40 = "OT" 2.93a; GRSTCTL @0x10: bit31 AHB idle, soft
+     * reset / FIFO flush bits complete immediately; GHWCFG1..4 describe a
+     * device-only core with 16 endpoints and dynamic FIFOs.
+     */
+    { "usb",    0x0040, 0, 0x4f54293a },
+    { "usb",    0x0010, 0x80000000, 0, 0x000007f3 },
+    { "usb",    0x0044, 0, 0x00000000 },
+    { "usb",    0x0048, 0, 0x228ddd50 },
+    { "usb",    0x004c, 0, 0x0f0f1440 },
+    { "usb",    0x0050, 0, 0xdbf08030 },
+    { NULL }
+};
+
+struct SprdRegsState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    uint32_t size;
+    char *kind;
+    uint32_t *regs;
+    qemu_irq cpu_release[4];
+    qemu_irq cpu_off[4];
+    uint32_t (*standby_cb)(void *opaque);   /* "ahb": CA7_STANDBY_STATUS */
+    void *standby_opaque;        /* "pmu": PD_CA7_Cn FORCE_SHUTDOWN raised */
+    bool setclr;                /* +0x1000 set / +0x2000 clear aliases */    /* "ahb": CA7 core n leaves reset */
+};
+
+#define SPRD_REG_SET        0x1000
+#define SPRD_REG_CLR        0x2000
+
+/* AP_AHB CA7_RST_SET (@0x08): bit n holds Cortex-A7 core n in reset */
+#define AHB_CA7_RST_SET     0x0008
+/* AP_AHB CA7_STANDBY_STATUS (@0x3034): bit n = core n in WFI / powered off */
+#define AHB_CA7_STANDBY     0x3034
+
+static const SprdRegQuirk *sprd_regs_quirk(SprdRegsState *s, hwaddr off)
+{
+    if (!s->kind) {
+        return NULL;
+    }
+    for (const SprdRegQuirk *q = sprd_reg_quirks; q->kind; q++) {
+        if (q->offset == off && !strcmp(q->kind, s->kind)) {
+            return q;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * PMU_APB PWR_STATUS0_DBG (@0xbc on SC7727S): one 4-bit state per power
+ * domain, 7 = shut down.  Derive it from each domain's FORCE_SHUTDOWN bit
+ * (bit 25 of its PD_*_CFG) so clk-sc's MM-domain wait and platsmp's
+ * powerdown_cpus() see the transition they poll for.
+ */
+#define PMU_PWR_STATUS0_DBG     0x00bc
+#define PMU_PD_FORCE_SHUTDOWN   (1u << 25)
+
+static uint32_t sprd_pmu_status0(SprdRegsState *s)
+{
+    static const struct { uint16_t cfg; uint8_t shift; } pd[] = {
+        { 0x00,  0 },   /* CA7_TOP */
+        { 0x04,  4 },   /* CA7_C0 */
+        { 0x08,  8 },   /* CA7_C1 */
+        { 0x0c, 12 },   /* CA7_C2 */
+        { 0x10, 16 },   /* CA7_C3 */
+        { 0x20, 24 },   /* GPU_TOP */
+        { 0x1c, 28 },   /* MM_TOP */
+    };
+    uint32_t v = 0;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(pd); i++) {
+        if (s->regs[pd[i].cfg >> 2] & PMU_PD_FORCE_SHUTDOWN) {
+            v |= 7u << pd[i].shift;
+        }
+    }
+    return v;
+}
+
+static uint64_t sprd_regs_read(void *opaque, hwaddr off, unsigned size)
+{
+    SprdRegsState *s = opaque;
+    const SprdRegQuirk *q;
+    uint32_t v;
+
+    if (off + 4 > s->size) {
+        return 0;
+    }
+    v = s->regs[off >> 2];
+    if (s->kind && !strcmp(s->kind, "pmu") && off == PMU_PWR_STATUS0_DBG) {
+        v = sprd_pmu_status0(s);
+    }
+    if (s->kind && !strcmp(s->kind, "ahb") && off == AHB_CA7_STANDBY) {
+        v = s->standby_cb ? s->standby_cb(s->standby_opaque) : 0;
+    }
+    q = sprd_regs_quirk(s, off & ~3);
+    if (q) {
+        v |= q->set_on_read;
+    }
+    qemu_log_mask(LOG_UNIMP, "%s[%s]: read  0x%04" HWADDR_PRIx " = 0x%08x\n",
+                  TYPE_SPRD_REGS, s->kind ? s->kind : "?", off, v);
+    return v;
+}
+
+static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
+                            unsigned size)
+{
+    SprdRegsState *s = opaque;
+
+    const SprdRegQuirk *q;
+
+    if (off + 4 > s->size) {
+        return;
+    }
+    if (s->setclr && off >= SPRD_REG_SET && off < SPRD_REG_CLR + SPRD_REG_SET) {
+        /*
+         * Global register blocks mirror every register at +0x1000 (write 1
+         * to set) and +0x2000 (write 1 to clear); clk-sc and sci_glb_set()
+         * use these for gates, resets and power-domain controls.
+         */
+        bool set = off < SPRD_REG_CLR;
+
+        off &= SPRD_REG_SET - 1;
+        val = set ? s->regs[off >> 2] | val : s->regs[off >> 2] & ~val;
+    }
+    q = sprd_regs_quirk(s, off & ~3);
+    if (q) {
+        val &= ~q->self_clear;
+    }
+    qemu_log_mask(LOG_UNIMP, "%s[%s]: write 0x%04" HWADDR_PRIx " = 0x%08x\n",
+                  TYPE_SPRD_REGS, s->kind ? s->kind : "?", off,
+                  (uint32_t)val);
+    if (s->kind && !strcmp(s->kind, "pmu") && off >= 0x08 && off <= 0x10) {
+        /* PD_CA7_C1..C3_CFG: platsmp powerdown_cpus() forcing a core off */
+        unsigned n = off / 4 - 1;
+        uint32_t raised = (uint32_t)val & ~s->regs[off >> 2];
+
+        s->regs[off >> 2] = val;
+        if (raised & PMU_PD_FORCE_SHUTDOWN) {
+            qemu_irq_pulse(s->cpu_off[n]);
+        }
+        return;
+    }
+    if (s->kind && !strcmp(s->kind, "ahb") && off == AHB_CA7_RST_SET) {
+        /*
+         * arch/arm/mach-sc/platsmp.c: the kernel stores the entry point at
+         * AHB+0x18+4n, asserts then de-asserts core n's reset here.  Tell
+         * the machine on the falling edge so it can start that core.
+         */
+        uint32_t released = s->regs[off >> 2] & ~(uint32_t)val;
+
+        s->regs[off >> 2] = val;
+        for (int n = 1; n < 4; n++) {
+            if (released & (1u << n)) {
+                qemu_irq_pulse(s->cpu_release[n]);
+            }
+        }
+        return;
+    }
+    s->regs[off >> 2] = val;
+}
+
+static const MemoryRegionOps sprd_regs_ops = {
+    .read = sprd_regs_read,
+    .write = sprd_regs_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void sprd_regs_reset(DeviceState *dev)
+{
+    SprdRegsState *s = SPRD_REGS(dev);
+
+    memset(s->regs, 0, s->size);
+    for (const SprdRegQuirk *q = sprd_reg_quirks; q->kind; q++) {
+        if (s->kind && !strcmp(q->kind, s->kind) && q->offset < s->size) {
+            s->regs[q->offset >> 2] = q->reset;
+        }
+    }
+}
+
+static void sprd_regs_realize(DeviceState *dev, Error **errp)
+{
+    SprdRegsState *s = SPRD_REGS(dev);
+
+    if (!s->size || (s->size & 3)) {
+        error_setg(errp, "sprd-regs: bad size 0x%x", s->size);
+        return;
+    }
+    s->regs = g_new0(uint32_t, s->size / 4);
+    memory_region_init_io(&s->iomem, OBJECT(dev), &sprd_regs_ops, s,
+                          s->kind ? s->kind : TYPE_SPRD_REGS, s->size);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+    qdev_init_gpio_out_named(dev, s->cpu_release, "cpu-release", 4);
+    qdev_init_gpio_out_named(dev, s->cpu_off, "cpu-off", 4);
+}
+
+void sprd_regs_set_standby_cb(DeviceState *dev,
+                              uint32_t (*cb)(void *opaque), void *opaque)
+{
+    SprdRegsState *s = SPRD_REGS(dev);
+
+    s->standby_cb = cb;
+    s->standby_opaque = opaque;
+}
+
+static Property sprd_regs_props[] = {
+    DEFINE_PROP_BOOL("set-clr-alias", SprdRegsState, setclr, false),
+    DEFINE_PROP_UINT32("size", SprdRegsState, size, 0x1000),
+    DEFINE_PROP_STRING("kind", SprdRegsState, kind),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
+static void sprd_regs_class_init(ObjectClass *oc, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = sprd_regs_realize;
+    device_class_set_legacy_reset(dc, sprd_regs_reset);
+    device_class_set_props(dc, sprd_regs_props);
+}
+
+static const TypeInfo sprd_regs_info = {
+    .name = TYPE_SPRD_REGS,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(SprdRegsState),
+    .class_init = sprd_regs_class_init,
+};
+
+/* ------------------------------------------------------------------ */
+
+OBJECT_DECLARE_SIMPLE_TYPE(SprdHwlockState, SPRD_HWLOCK)
+
+#define HWLOCK_NUM      32
+#define HWLOCK_TOKEN    0x800
+#define HWLOCK_VERID    0xffc
+
+struct SprdHwlockState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    uint32_t taken;         /* bitmap */
+};
+
+static uint64_t sprd_hwlock_read(void *opaque, hwaddr off, unsigned size)
+{
+    SprdHwlockState *s = opaque;
+
+    if (off == HWLOCK_VERID) {
+        return 0x100;
+    }
+    if (off == 0x4) {                       /* TTLSTS: any lock busy */
+        return s->taken != 0;
+    }
+    if (off == 0x8) {                       /* DTLSTS: detail */
+        return s->taken;
+    }
+    if (off >= HWLOCK_TOKEN && off < HWLOCK_TOKEN + 4 * HWLOCK_NUM) {
+        unsigned n = (off - HWLOCK_TOKEN) / 4;
+
+        if (s->taken & (1u << n)) {
+            return 1;                       /* busy */
+        }
+        s->taken |= 1u << n;                /* read-to-lock */
+        return 0;
+    }
+    return 0;
+}
+
+static void sprd_hwlock_write(void *opaque, hwaddr off, uint64_t val,
+                              unsigned size)
+{
+    SprdHwlockState *s = opaque;
+
+    if (off == 0x0) {                       /* CLEAR: bitmap of locks */
+        s->taken &= ~(uint32_t)val;
+    } else if (off >= HWLOCK_TOKEN && off < HWLOCK_TOKEN + 4 * HWLOCK_NUM) {
+        s->taken &= ~(1u << ((off - HWLOCK_TOKEN) / 4));
+    }
+}
+
+static const MemoryRegionOps sprd_hwlock_ops = {
+    .read = sprd_hwlock_read,
+    .write = sprd_hwlock_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void sprd_hwlock_reset(DeviceState *dev)
+{
+    SPRD_HWLOCK(dev)->taken = 0;
+}
+
+static void sprd_hwlock_init(Object *obj)
+{
+    SprdHwlockState *s = SPRD_HWLOCK(obj);
+
+    memory_region_init_io(&s->iomem, obj, &sprd_hwlock_ops, s,
+                          TYPE_SPRD_HWLOCK, 0x1000);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+}
+
+static void sprd_hwlock_class_init(ObjectClass *oc, void *data)
+{
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), sprd_hwlock_reset);
+}
+
+static const TypeInfo sprd_hwlock_info = {
+    .name = TYPE_SPRD_HWLOCK,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(SprdHwlockState),
+    .instance_init = sprd_hwlock_init,
+    .class_init = sprd_hwlock_class_init,
+};
+
+static void sprd_glb_register(void)
+{
+    type_register_static(&sprd_regs_info);
+    type_register_static(&sprd_hwlock_info);
+}
+type_init(sprd_glb_register)

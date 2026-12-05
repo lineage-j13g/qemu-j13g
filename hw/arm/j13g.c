@@ -1,0 +1,408 @@
+/*
+ * Samsung Galaxy J1 3G (SM-J100H, "j13g"): Spreadtrum SC7727S (sc8830 /
+ * scx30g "t-shark") machine.
+ *
+ * Purpose: boot the j13g Linux 3.18 port (and its 3.10 stock kernel) with
+ * serial console, framebuffer and eMMC/SD without hardware.  The memory map
+ * and IRQ numbers come from include/hw/arm/sc8830.h, which documents where
+ * each value was taken from in the kernel tree.
+ *
+ * Not emulated (left as logged dummy register blocks): modem/SIPC, Mali-400,
+ * camera, VSP, audio, USB device, Wi-Fi/BT.  The guest still probes them;
+ * they simply never see their hardware respond.
+ *
+ * Example:
+ *   qemu-system-arm -M j13g -m 512M \
+ *     -kernel zImage -dtb sprd-scx35_j13g_rev02.dtb -initrd ramdisk.cpio.gz \
+ *     -drive if=sd,index=0,format=raw,file=emmc.img \
+ *     -serial stdio -append "console=ttyS1,115200n8"
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/units.h"
+#include "qemu/error-report.h"
+#include "hw/boards.h"
+#include "hw/sysbus.h"
+#include "hw/irq.h"
+#include "qemu/main-loop.h"
+#include "qemu/log.h"
+#include "hw/qdev-properties.h"
+#include "hw/arm/boot.h"
+#include "hw/cpu/a15mpcore.h"
+#include "hw/misc/unimp.h"
+#include "hw/sd/sdhci.h"
+#include "hw/sd/sd.h"
+#include "sysemu/device_tree.h"
+#include "exec/address-spaces.h"
+#include "sysemu/sysemu.h"
+#include "sysemu/blockdev.h"
+#include "sysemu/block-backend.h"
+#include "target/arm/cpu.h"
+#include "target/arm/arm-powerctl.h"
+#include "exec/address-spaces.h"
+#include "hw/arm/sc8830.h"
+
+typedef struct J13gRegBlock {
+    const char *kind;
+    hwaddr base;
+    uint32_t size;
+} J13gRegBlock;
+
+/*
+ * Clock/power/glue blocks the kernel reads and writes during boot.  They
+ * are plain register files (see hw/misc/sprd_glb.c) so values written can
+ * be read back, which the vendor drivers rely on.
+ */
+static const J13gRegBlock j13g_reg_blocks[] = {
+    { "dma0",    SC8830_DMA0_BASE,    0x4000 },
+    { "usb",     SC8830_USB_BASE,     0x1000 },
+    { "gsp",     SC8830_GSP_BASE,     0x1000 },
+    { "ahb",     SC8830_AHB_BASE,     0x10000 },
+    { "dsi",     SC8830_DSI_BASE,     0x1000 },
+    { "gspmmu",  SC8830_GSPMMU_BASE,  0x10000 },
+    { "pub",     SC8830_PUB_BASE,     0x10000 },
+    { "audio",   SC8830_AUDIO_BASE,   0x2000 },
+    { "i2c-aon", SC8830_I2C_AON_BASE, 0x1000 },
+    { "int",     SC8830_INT_BASE,     0x1000 },
+    { "eic",     SC8830_EIC_BASE,     0x1000 },
+    { "efuse",   SC8830_EFUSE_BASE,   0x1000 },
+    { "kpd",     SC8830_KPD_BASE,     0x1000 },
+    { "pwm",     SC8830_PWM_BASE,     0x1000 },
+    { "gpio",    SC8830_GPIO_BASE,    0x1000 },
+    { "wdg",     SC8830_WDG_BASE,     0x1000 },
+    { "pin",     SC8830_PIN_BASE,     0x1000 },
+    { "pmu",     SC8830_PMU_BASE,     0x10000 },
+    { "ipi",     SC8830_IPI_BASE,     0x1000 },
+    { "aonckg",  SC8830_AONCKG_BASE,  0x1000 },
+    { "aonapb",  SC8830_AONAPB_BASE,  0x10000 },
+    { "thm",     SC8830_THM_BASE,     0x1000 },
+    { "ca7wdg",  SC8830_CA7WDG_BASE,  0x1000 },
+    { "mali",    SC8830_MALI_BASE,    0x10000 },
+    { "gpuapb",  SC8830_GPUAPB_BASE,  0x1000 },
+    { "dcam",    SC8830_DCAM_BASE,    0x10000 },
+    { "mmahb",   SC8830_MMAHB_BASE,   0x4000 },
+    { "mmckg",   SC8830_MMCKG_BASE,   0x1000 },
+    { "apbckg",  SC8830_APBCKG_BASE,  0x1000 },
+    { "apbreg",  SC8830_APBREG_BASE,  0x10000 },
+    { "intc0",   SC8830_INTC0_BASE,           0x1000 },
+    { "intc1",   SC8830_INTC0_BASE + 0x100000, 0x1000 },
+    { "intc2",   SC8830_INTC0_BASE + 0x200000, 0x1000 },
+    { "intc3",   SC8830_INTC0_BASE + 0x300000, 0x1000 },
+};
+
+static struct arm_boot_info j13g_binfo;
+
+/*
+ * QEMU's ARM loader puts the initrd (and the DTB after it) at
+ * loader_start + 128M.  On j13g that is 0x88000000, the CP modem area the
+ * DTS marks no-map, so Linux could not read either.  Start the loader
+ * window above the modem carve-out instead (S-Boot itself uses ~0x855xxxxx),
+ * then put the real DDR base back into the /memory node.
+ */
+#define J13G_LOADER_OFFSET  0x0a000000
+
+static void j13g_modify_dtb(const struct arm_boot_info *info, void *fdt)
+{
+    g_autofree char *node = g_strdup_printf("/memory@%" PRIx64,
+                                            (uint64_t)info->loader_start);
+
+    qemu_fdt_setprop_sized_cells(fdt, node, "reg",
+                                 1, SC8830_DDR_BASE, 1, info->ram_size);
+}
+
+/*
+ * SC7727S cores report MPIDR 0x80000f0n (cluster 15), matching the
+ * cpu@f00 / cpu@f01 nodes in the j13g DTS.
+ */
+#define J13G_MPIDR(n)   (0xf00 | (n))
+#define J13G_CPU_JUMP   (SC8830_AHB_BASE + 0x18)   /* CPU_JUMP_VADDR, +4*n */
+
+static QEMUBH *j13g_release_bh;
+static unsigned j13g_release_pending;
+
+/*
+ * Runs outside the AHB register write, so reading CPU_JUMP back through
+ * the bus doesn't trip QEMU's MMIO re-entrancy guard.
+ */
+static void j13g_release_bh_cb(void *opaque)
+{
+    unsigned pending = qatomic_xchg(&j13g_release_pending, 0);
+
+    for (int n = 1; n < 4; n++) {
+        uint32_t entry;
+        int ret;
+
+        if (!(pending & (1u << n))) {
+            continue;
+        }
+        entry = address_space_ldl_le(&address_space_memory,
+                                     J13G_CPU_JUMP + 4 * n,
+                                     MEMTXATTRS_UNSPECIFIED, NULL);
+        /* the boot ROM would jump straight to the kernel's holding pen */
+        ret = arm_set_cpu_on(J13G_MPIDR(n), entry, 0, 1, false);
+        qemu_log_mask(LOG_UNIMP, "j13g: release cpu%d @0x%08x -> %d\n",
+                      n, entry, ret);
+    }
+}
+
+/* AP_AHB CA7_STANDBY_STATUS: core in WFI, or its power domain is off */
+static uint32_t j13g_ca7_standby(void *opaque)
+{
+    CPUState *cs;
+    uint32_t v = 0;
+
+    CPU_FOREACH(cs) {
+        if (cs->cpu_index < 4 &&
+            (cs->halted || ARM_CPU(cs)->power_state == PSCI_OFF)) {
+            v |= 1u << cs->cpu_index;
+        }
+    }
+    return v;
+}
+
+/* PMU forced core n's power domain off (CPU hotplug "kill") */
+static void j13g_cpu_off(void *opaque, int n, int level)
+{
+    if (level) {
+        int ret = arm_set_cpu_off(J13G_MPIDR(n));
+
+        qemu_log_mask(LOG_UNIMP, "j13g: power off cpu%d -> %d\n", n, ret);
+    }
+}
+
+static void j13g_cpu_release(void *opaque, int n, int level)
+{
+    if (level) {
+        qatomic_or(&j13g_release_pending, 1u << n);
+        qemu_bh_schedule(j13g_release_bh);
+    }
+}
+
+static DeviceState *j13g_sysbus(const char *type, hwaddr base,
+                                DeviceState *gic, int irq)
+{
+    DeviceState *dev = qdev_new(type);
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    if (irq >= 0) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(gic, irq));
+    }
+    return dev;
+}
+
+static void j13g_timer(hwaddr base, DeviceState *gic, const int irqs[3])
+{
+    DeviceState *dev = j13g_sysbus(TYPE_SPRD_TIMER, base, gic, -1);
+
+    for (int i = 0; i < 3; i++) {
+        if (irqs[i] >= 0) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), i,
+                               qdev_get_gpio_in(gic, irqs[i]));
+        }
+    }
+}
+
+static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
+                       const char *card_type)
+{
+    DeviceState *dev = qdev_new(TYPE_SYSBUS_SDHCI);
+    DriveInfo *di;
+
+    qdev_prop_set_uint8(dev, "sd-spec-version", 3);
+    /*
+     * UHS-I: makes HOST_CONTROL2 writable, so the vendor driver's 1.8V
+     * signalling switch (needed by the 1.8V-only eMMC VCCQ) reads back OK.
+     */
+    qdev_prop_set_uint8(dev, "uhs", 1);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(gic, irq));
+
+    di = drive_get(IF_SD, 0, unit);
+    if (di) {
+        DeviceState *card = qdev_new(card_type);
+
+        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
+                                &error_fatal);
+        qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"),
+                               &error_fatal);
+    }
+}
+
+static void j13g_init(MachineState *machine)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    MemoryRegion *iram0 = g_new(MemoryRegion, 1);
+    MemoryRegion *iram1 = g_new(MemoryRegion, 1);
+    DeviceState *gic, *dev;
+    unsigned ncpu = machine->smp.cpus;
+
+    if (machine->ram_size > 1 * GiB) {
+        error_report("j13g: at most 1 GiB of RAM is supported");
+        exit(1);
+    }
+
+    /* 1. Cortex-A7 cores (CBAR -> private peripheral base) */
+    for (unsigned n = 0; n < ncpu; n++) {
+        Object *cpu = object_new(machine->cpu_type);
+
+        object_property_set_bool(cpu, "has_el3", false, &error_fatal);
+        object_property_set_bool(cpu, "has_el2", false, &error_fatal);
+        object_property_set_int(cpu, "reset-cbar", SC8830_CORE_BASE,
+                                &error_fatal);
+        object_property_set_int(cpu, "mp-affinity", J13G_MPIDR(n),
+                                &error_fatal);
+        if (n) {
+            object_property_set_bool(cpu, "start-powered-off", true,
+                                     &error_fatal);
+        }
+        qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+        object_unref(cpu);
+    }
+
+    /* 2. DDR at 0x80000000 and on-chip RAM */
+    memory_region_add_subregion(sysmem, SC8830_DDR_BASE, machine->ram);
+    memory_region_init_ram(iram0, NULL, "j13g.iram0", SC8830_IRAM0_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, SC8830_IRAM0_BASE, iram0);
+    memory_region_init_ram(iram1, NULL, "j13g.iram1", SC8830_IRAM1_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, SC8830_IRAM1_BASE, iram1);
+
+    /* 3. GICv2 in the A7 MPCore private region */
+    gic = qdev_new(TYPE_A15MPCORE_PRIV);
+    qdev_prop_set_uint32(gic, "num-cpu", ncpu);
+    qdev_prop_set_uint32(gic, "num-irq", SC8830_GIC_NUM_IRQ);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(gic), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(gic), 0, SC8830_CORE_BASE);
+    for (unsigned n = 0; n < ncpu; n++) {
+        DeviceState *cpudev = DEVICE(qemu_get_cpu(n));
+        SysBusDevice *sbd = SYS_BUS_DEVICE(gic);
+
+        sysbus_connect_irq(sbd, n, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(sbd, n + ncpu,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+        sysbus_connect_irq(sbd, n + 2 * ncpu,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_VIRQ));
+        sysbus_connect_irq(sbd, n + 3 * ncpu,
+                           qdev_get_gpio_in(cpudev, ARM_CPU_VFIQ));
+    }
+
+    /*
+     * 4. Catch-all for every other peripheral window, so that a driver
+     * touching something we do not model reads zero instead of taking an
+     * external abort.  Specific devices below take priority.
+     */
+    create_unimplemented_device("ahb-periph", 0x20000000, 0x10000000);
+    create_unimplemented_device("ddr-ctl",    0x30000000, 0x10000000);
+    create_unimplemented_device("aon-periph", 0x40000000, 0x10000000);
+    create_unimplemented_device("gpu-mm",     0x60000000, 0x10000000);
+    create_unimplemented_device("apb-periph", 0x70000000, 0x10000000);
+
+    /* 5. Register-file blocks (clocks, power, pinmux, glue) */
+    for (size_t i = 0; i < ARRAY_SIZE(j13g_reg_blocks); i++) {
+        const J13gRegBlock *b = &j13g_reg_blocks[i];
+
+        dev = qdev_new(TYPE_SPRD_REGS);
+        qdev_prop_set_string(dev, "kind", b->kind);
+        qdev_prop_set_uint32(dev, "size", b->size);
+        qdev_prop_set_bit(dev, "set-clr-alias", b->size >= 0x4000 &&
+                          (!strcmp(b->kind, "ahb") || !strcmp(b->kind, "pmu") ||
+                           !strcmp(b->kind, "aonapb") ||
+                           !strcmp(b->kind, "apbreg") ||
+                           !strcmp(b->kind, "mmahb")));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, b->base);
+        if (b->base == SC8830_PMU_BASE) {
+            for (unsigned n = 1; n < ncpu; n++) {
+                qdev_connect_gpio_out_named(dev, "cpu-off", n,
+                                            qemu_allocate_irq(j13g_cpu_off,
+                                                              NULL, n));
+            }
+        }
+        if (b->base == SC8830_AHB_BASE) {
+            j13g_release_bh = qemu_bh_new(j13g_release_bh_cb, NULL);
+            sprd_regs_set_standby_cb(dev, j13g_ca7_standby, NULL);
+            /* only cores that exist can be released */
+            for (unsigned n = 1; n < ncpu; n++) {
+                qdev_connect_gpio_out_named(dev, "cpu-release", n,
+                                            qemu_allocate_irq(j13g_cpu_release,
+                                                              NULL, n));
+            }
+        }
+    }
+
+    /* 6. UARTs: -serial #0 is UART1 (Linux ttyS1, the j13g console) */
+    for (int i = 0; i < 4; i++) {
+        static const hwaddr base[] = {
+            SC8830_UART0_BASE, SC8830_UART1_BASE,
+            SC8830_UART2_BASE, SC8830_UART3_BASE };
+        static const int irq[] = {
+            SC8830_IRQ_UART0, SC8830_IRQ_UART1,
+            SC8830_IRQ_UART2, SC8830_IRQ_UART3 };
+        static const int hd[] = { 1, 0, 2, 3 };
+
+        dev = qdev_new(TYPE_SPRD_UART);
+        qdev_prop_set_chr(dev, "chardev", serial_hd(hd[i]));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base[i]);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(gic, irq[i]));
+    }
+
+    /* 7. Timers.  See arch/arm/mach-sc/timer_sc8830.c for the roles. */
+    j13g_timer(SC8830_GPTIMER0_BASE, gic,
+               (const int[3]){ SC8830_IRQ_AONTMR0, -1, -1 });
+    j13g_timer(SC8830_APTIMER0_BASE, gic,
+               (const int[3]){ SC8830_IRQ_APTMR0, SC8830_IRQ_APTMR1, -1 });
+    j13g_timer(SC8830_APTIMER1_BASE, gic,
+               (const int[3]){ SC8830_IRQ_APTMR2, -1, -1 });
+    j13g_timer(SC8830_APTIMER2_BASE, gic,
+               (const int[3]){ SC8830_IRQ_APTMR4, -1, -1 });
+    j13g_sysbus(TYPE_SPRD_SYSCNT, SC8830_SYSCNT_BASE, gic, -1);
+
+    /* 8. Hardware spinlocks, ADI + SC2723S PMIC */
+    j13g_sysbus(TYPE_SPRD_HWLOCK, SC8830_HWLOCK0_BASE, gic, -1);
+    j13g_sysbus(TYPE_SPRD_HWLOCK, SC8830_HWLOCK1_BASE, gic, -1);
+    dev = j13g_sysbus(TYPE_SPRD_ADI, SC8830_ADI_BASE, gic, SC8830_IRQ_ADI);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, SC8830_ADISLAVE_BASE);
+
+    /* 9. Display */
+    j13g_sysbus(TYPE_SPRD_DISPC, SC8830_LCDC_BASE, gic, SC8830_IRQ_DISPC);
+
+    /* 10. Storage: -drive if=sd,index=0 eMMC, index=1 microSD */
+    j13g_sdhci(SC8830_EMMC_BASE, gic, SC8830_IRQ_EMMC, 0, TYPE_EMMC);
+    j13g_sdhci(SC8830_SDIO0_BASE, gic, SC8830_IRQ_SDIO0, 1, TYPE_SD_CARD);
+
+    /* 11. Boot zImage + DTB (+ initrd) */
+    j13g_binfo.loader_start = SC8830_DDR_BASE + J13G_LOADER_OFFSET;
+    j13g_binfo.ram_size = machine->ram_size;
+    j13g_binfo.modify_dtb = j13g_modify_dtb;
+    j13g_binfo.board_id = -1;           /* device tree only */
+    arm_load_kernel(ARM_CPU(first_cpu), machine, &j13g_binfo);
+}
+
+static void j13g_machine_init(MachineClass *mc)
+{
+    static const char * const valid_cpu_types[] = {
+        ARM_CPU_TYPE_NAME("cortex-a7"),
+        NULL
+    };
+
+    mc->desc = "Samsung Galaxy J1 3G (SM-J100H, Spreadtrum SC7727S)";
+    mc->init = j13g_init;
+    mc->max_cpus = 2;
+    mc->default_cpus = 1;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a7");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = SC8830_DDR_SIZE_J13G;
+    mc->default_ram_id = "j13g.ram";
+    mc->block_default_type = IF_SD;
+    mc->ignore_memory_transaction_failures = true;
+}
+
+DEFINE_MACHINE("j13g", j13g_machine_init)
