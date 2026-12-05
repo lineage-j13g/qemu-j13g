@@ -337,6 +337,24 @@ static void sdhci_send_command(SDHCIState *s)
     request.cmd = s->cmdreg >> 8;
     request.arg = s->argument;
 
+    /*
+     * SDHCI v3.00 Auto CMD23: for a multi-block data command with transfer
+     * mode bits [3:2] == 10b, the controller first issues CMD23 with the
+     * block count held in ARGUMENT2 (the SDMA system address register).
+     */
+    if ((s->cmdreg & SDHC_CMD_DATA_PRESENT) &&
+        (s->trnmod & SDHC_TRNS_MULTI) &&
+        (s->trnmod & (SDHC_TRNS_ACMD12 | SDHC_TRNS_ACMD23)) ==
+            SDHC_TRNS_ACMD23) {
+        SDRequest sbc = { .cmd = 23, .arg = s->sdmasysad };
+        uint8_t sbc_rsp[16];
+
+        trace_sdhci_send_command(sbc.cmd, sbc.arg);
+        if (sdbus_do_command(&s->sdbus, &sbc, sbc_rsp) != 4) {
+            s->acmd12errsts |= 1;   /* Auto CMD not executed */
+        }
+    }
+
     trace_sdhci_send_command(request.cmd, request.arg);
     rlen = sdbus_do_command(&s->sdbus, &request, response);
 

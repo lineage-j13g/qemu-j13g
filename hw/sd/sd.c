@@ -400,6 +400,14 @@ static void sd_set_ocr(SDState *sd)
 {
     /* All voltages OK */
     sd->ocr = R_OCR_VDD_VOLTAGE_WIN_HI_MASK;
+    if (sd_is_emmc(sd)) {
+        /*
+         * Real eMMC parts are dual voltage (OCR 0x40ff8080): also advertise
+         * the 1.70-1.95V window, which hosts with a 1.8V-only VCCQ (e.g. the
+         * Spreadtrum SC8830 eMMC slot) require.
+         */
+        sd->ocr |= 1 << 7;
+    }
 
     if (sd_is_spi(sd)) {
         /*
@@ -747,7 +755,12 @@ static void sd_response_r1_make(SDState *sd, uint8_t *response)
 
 static void sd_response_r3_make(SDState *sd, uint8_t *response)
 {
-    stl_be_p(response, sd->ocr & ACMD41_R3_MASK);
+    uint32_t r3_mask = ACMD41_R3_MASK;
+
+    if (sd_is_emmc(sd)) {
+        r3_mask |= R_OCR_DUAL_VOLTAGE_CARD_MASK;   /* 1.70-1.95V window */
+    }
+    stl_be_p(response, sd->ocr & r3_mask);
 }
 
 static void sd_response_r6_make(SDState *sd, uint8_t *response)
@@ -1728,7 +1741,11 @@ static sd_rsp_type_t sd_cmd_SEND_TUNING_BLOCK(SDState *sd, SDRequest req)
 /* CMD23 */
 static sd_rsp_type_t sd_cmd_SET_BLOCK_COUNT(SDState *sd, SDRequest req)
 {
-    if (sd->spec_version < SD_PHY_SPECv3_01_VERS) {
+    /*
+     * CMD23 is mandatory for eMMC (JESD84 4.x); the "emmc" type has no
+     * spec_version property (it stays 0), so only gate SD cards on it.
+     */
+    if (!sd_is_emmc(sd) && sd->spec_version < SD_PHY_SPECv3_01_VERS) {
         return sd_cmd_illegal(sd, req);
     }
 
