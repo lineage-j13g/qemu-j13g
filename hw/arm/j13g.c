@@ -34,6 +34,8 @@
 #include "hw/misc/unimp.h"
 #include "hw/sd/sdhci.h"
 #include "hw/sd/sd.h"
+#include "hw/i2c/i2c.h"
+#include "hw/i2c/bitbang_i2c.h"
 #include "sysemu/device_tree.h"
 #include "exec/address-spaces.h"
 #include "sysemu/sysemu.h"
@@ -57,7 +59,7 @@ typedef struct J13gRegBlock {
  */
 static const J13gRegBlock j13g_reg_blocks[] = {
     { "dma0",    SC8830_DMA0_BASE,    0x4000 },
-    { "usb",     SC8830_USB_BASE,     0x1000 },
+    { "usb",     SC8830_USB_BASE,     0x40000 },
     { "gsp",     SC8830_GSP_BASE,     0x1000 },
     { "ahb",     SC8830_AHB_BASE,     0x10000 },
     { "dsi",     SC8830_DSI_BASE,     0x1000 },
@@ -70,16 +72,13 @@ static const J13gRegBlock j13g_reg_blocks[] = {
     { "efuse",   SC8830_EFUSE_BASE,   0x1000 },
     { "kpd",     SC8830_KPD_BASE,     0x1000 },
     { "pwm",     SC8830_PWM_BASE,     0x1000 },
-    { "gpio",    SC8830_GPIO_BASE,    0x1000 },
     { "wdg",     SC8830_WDG_BASE,     0x1000 },
     { "pin",     SC8830_PIN_BASE,     0x1000 },
     { "pmu",     SC8830_PMU_BASE,     0x10000 },
-    { "ipi",     SC8830_IPI_BASE,     0x1000 },
     { "aonckg",  SC8830_AONCKG_BASE,  0x1000 },
     { "aonapb",  SC8830_AONAPB_BASE,  0x10000 },
     { "thm",     SC8830_THM_BASE,     0x1000 },
     { "ca7wdg",  SC8830_CA7WDG_BASE,  0x1000 },
-    { "mali",    SC8830_MALI_BASE,    0x10000 },
     { "gpuapb",  SC8830_GPUAPB_BASE,  0x1000 },
     { "dcam",    SC8830_DCAM_BASE,    0x10000 },
     { "mmahb",   SC8830_MMAHB_BASE,   0x4000 },
@@ -218,6 +217,12 @@ static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
      * signalling switch (needed by the 1.8V-only eMMC VCCQ) reads back OK.
      */
     qdev_prop_set_uint8(dev, "uhs", 1);
+    /*
+     * Like the real Spreadtrum host, report 3.3V, 3.0V and 1.8V: the j13g
+     * DTS "host-caps-mask" then leaves 1.8V for eMMC and 3.0V for microSD
+     * (QEMU's default lacks 3.0V, so the SD slot had no voltage at all).
+     */
+    qdev_prop_set_uint64(dev, "capareg", 0x077834b4);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(gic, irq));
@@ -233,12 +238,80 @@ static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
     }
 }
 
+/* GPIO lines the j13g DTS wires to I2C chips (gpio@f5220000 = d-gpio) */
+#define J13G_GPIO_TSP_INT       82      /* bt432_ts "gpios" */
+#define J13G_GPIO_MUIC_SDA      150     /* i2c_gpio@2 */
+#define J13G_GPIO_MUIC_SCL      151
+#define J13G_GPIO_PANEL_ESD     236     /* gen-panel-esd-gpio, active high */
+
+static I2CSlave *j13g_i2c_regs(I2CBus *bus, uint8_t addr, const char *init,
+                               bool word)
+{
+    DeviceState *dev = qdev_new(TYPE_J13G_I2C_REGS);
+
+    if (init) {
+        qdev_prop_set_string(dev, "init", init);
+    }
+    qdev_prop_set_bit(dev, "word", word);
+    qdev_realize_and_unref(dev, BUS(bus), &error_fatal);
+    i2c_slave_set_address(I2C_SLAVE(dev), addr);
+    return I2C_SLAVE(dev);
+}
+
+/*
+ * I2C buses and the chips on them, per sprd-scx35_j13g_rev02.dts.
+ * i2c0 holds only the camera sensor, which is probed when the camera
+ * opens; it stays empty (transfers NACK).
+ */
+static void j13g_i2c(DeviceState *gic, DeviceState *gpio)
+{
+    I2CBus *bus[4];
+    DeviceState *dev;
+
+    for (int i = 0; i < 4; i++) {
+        dev = j13g_sysbus(TYPE_SPRD_I2C, SC8830_I2C0_BASE + i * 0x100000,
+                          gic, SC8830_IRQ_I2C0 + i);
+        bus[i] = I2C_BUS(qdev_get_child_bus(dev, "i2c"));
+    }
+
+    /* i2c1: Zinitix BT432 touch @0x20, INT on GPIO 82 */
+    dev = DEVICE(i2c_slave_create_simple(bus[1], TYPE_ZINITIX_BT432, 0x20));
+    qdev_connect_gpio_out_named(dev, "int", 0,
+                                qdev_get_gpio_in(gpio, J13G_GPIO_TSP_INT));
+
+    /*
+     * i2c2: K2HH accelerometer @0x1d: WHO_AM_I 0x41, CTRL4 auto-increment,
+     * resting flat (+1 g on Z at +/-2 g full scale, 0x4000).
+     * CM36672P proximity @0x60: SMBus word registers, nothing near.
+     */
+    j13g_i2c_regs(bus[2], 0x1d, "0f=41,23=04,27=0f,2d=40", false);
+    j13g_i2c_regs(bus[2], 0x60, NULL, true);
+
+    /* i2c3: SM5701 charger/flash MFD @0x49 (no cable, battery present) */
+    j13g_i2c_regs(bus[3], 0x49, NULL, false);
+
+    /*
+     * SM5504 MUIC @0x14 on the bit-banged i2c_gpio@2 (SDA GPIO 150, SCL
+     * 151): chip ID 0x01, INT_FLAG2 bit 1 (VBUS gone), ADC 0x1f (open):
+     * no cable attached.
+     */
+    dev = qdev_new(TYPE_GPIO_I2C);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    qdev_connect_gpio_out(gpio, J13G_GPIO_MUIC_SDA,
+                          qdev_get_gpio_in(dev, BITBANG_I2C_SDA));
+    qdev_connect_gpio_out(gpio, J13G_GPIO_MUIC_SCL,
+                          qdev_get_gpio_in(dev, BITBANG_I2C_SCL));
+    qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(gpio, J13G_GPIO_MUIC_SDA));
+    j13g_i2c_regs(I2C_BUS(qdev_get_child_bus(dev, "i2c")), 0x14,
+                  "01=01,04=02,07=1f", false);
+}
+
 static void j13g_init(MachineState *machine)
 {
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *iram0 = g_new(MemoryRegion, 1);
     MemoryRegion *iram1 = g_new(MemoryRegion, 1);
-    DeviceState *gic, *dev;
+    DeviceState *gic, *dev, *gpio;
     unsigned ncpu = machine->smp.cpus;
 
     if (machine->ram_size > 1 * GiB) {
@@ -370,6 +443,18 @@ static void j13g_init(MachineState *machine)
     j13g_sysbus(TYPE_SPRD_HWLOCK, SC8830_HWLOCK1_BASE, gic, -1);
     dev = j13g_sysbus(TYPE_SPRD_ADI, SC8830_ADI_BASE, gic, SC8830_IRQ_ADI);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, SC8830_ADISLAVE_BASE);
+
+    /* 8b. GPIO controller, I2C buses and the chips on them */
+    gpio = j13g_sysbus(TYPE_SPRD_GPIO, SC8830_GPIO_BASE, gic, SC8830_IRQ_GPIO);
+    /* unconnected pins float high; a healthy panel holds its ESD pin low */
+    qemu_set_irq(qdev_get_gpio_in(gpio, J13G_GPIO_PANEL_ESD), 0);
+    j13g_i2c(gic, gpio);
+
+    /* 8c. Mali-400 MP1 (register level: the driver probes, nothing renders) */
+    j13g_sysbus(TYPE_MALI400, SC8830_MALI_BASE, gic, SC8830_IRQ_GPU);
+
+    /* 8d. The modem: a silent CP answering SIPC through the IPI doorbell */
+    j13g_sysbus(TYPE_SPRD_CP_SIPC, SC8830_IPI_BASE, gic, SC8830_IRQ_SIPC_CPW);
 
     /* 9. Display */
     j13g_sysbus(TYPE_SPRD_DISPC, SC8830_LCDC_BASE, gic, SC8830_IRQ_DISPC);

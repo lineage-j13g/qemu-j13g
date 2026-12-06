@@ -49,10 +49,12 @@ static const SprdRegQuirk sprd_reg_quirks[] = {
      */
     { "aonapb", 0x00fc, 0, 0x8730b000 },
     /*
-     * DSI host (Synopsys DWC MIPI-DSI 1.21a, sprdfb/dsi_1_21a):
+     * DSI host (Synopsys DWC MIPI-DSI 1.21a, sprdfb/dsi_1_21a): VERSION @0x00
+     * must match on every re-init (TWRP blanks/unblanks the panel);
      * PHY_STATUS @0xb0 -> PLL locked + all lanes in stop state;
      * CMD_PKT_STATUS @0x74 -> command/payload FIFOs empty, not busy.
      */
+    { "dsi",    0x0000, 0, 0x3132312a },     /* VERSION: "121*" = 1.21a */
     { "dsi",    0x00b0, 0x1fff, 0 },
     { "dsi",    0x0074, 0x0015, 0 },
     /*
@@ -67,6 +69,28 @@ static const SprdRegQuirk sprd_reg_quirks[] = {
     { "usb",    0x0048, 0, 0x228ddd50 },
     { "usb",    0x004c, 0, 0x0f0f1440 },
     { "usb",    0x0050, 0, 0xdbf08030 },
+    /*
+     * FIFO size registers reset to the core's configured maximum depths,
+     * which dwc_otg_set_param_*_fifo_size() check its parameters against:
+     * GRXFSIZ 1024 words, GNPTXFSIZ 1024 @1024, DPTXFSIZ1..15 768 words.
+     */
+    { "usb",    0x0024, 0, 0x00000400 },
+    { "usb",    0x0028, 0, 0x04000400 },
+    { "usb",    0x0104, 0, 0x03000800 },
+    { "usb",    0x0108, 0, 0x03000b00 },
+    { "usb",    0x010c, 0, 0x03000e00 },
+    { "usb",    0x0110, 0, 0x03001100 },
+    { "usb",    0x0114, 0, 0x03001400 },
+    { "usb",    0x0118, 0, 0x03001700 },
+    { "usb",    0x011c, 0, 0x03001a00 },
+    { "usb",    0x0120, 0, 0x03001d00 },
+    { "usb",    0x0124, 0, 0x03002000 },
+    { "usb",    0x0128, 0, 0x03002300 },
+    { "usb",    0x012c, 0, 0x03002600 },
+    { "usb",    0x0130, 0, 0x03002900 },
+    { "usb",    0x0134, 0, 0x03002c00 },
+    { "usb",    0x0138, 0, 0x03002f00 },
+    { "usb",    0x013c, 0, 0x03003200 },
     { NULL }
 };
 

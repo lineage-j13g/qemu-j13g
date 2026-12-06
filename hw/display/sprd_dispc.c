@@ -12,9 +12,9 @@
  * console and DONE / UPDATE_DONE / DPI_VSYNC are raised, which is what
  * sprdfb's pan_display and Android's vsync wait for.
  *
- * Pixel format: with the R/B swap bit set (what sprdfb programs for 32bpp)
- * a pixel is the little-endian word A:B:G:R, i.e. bytes R,G,B,A in memory,
- * matching Android's RGBA_8888 gralloc buffers.
+ * Pixel format: format 3 is "ABGR" (bytes R,G,B,A); the R/B swap bit, which
+ * sprdfb programs for 32bpp, turns that into bytes B,G,R,A.  The j13g TWRP
+ * build writes BGRA, so this is what real hardware shows correctly.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -127,14 +127,19 @@ static void sprd_dispc_gfx_update(void *opaque)
             } else {
                 uint32_t p = ldl_le_p(s->line + x * 4);
 
-                if (swap) {         /* bytes R,G,B,A */
-                    r = p;
-                    g = p >> 8;
-                    b = p >> 16;
-                } else {            /* bytes B,G,R,A */
+                /*
+                 * Format 3 is "ABGR" (MSB..LSB): byte 0 is red.  The R/B
+                 * switch, which sprdfb sets for 32bpp, makes it B,G,R,A,
+                 * the order TWRP and Android's BGRA framebuffer use.
+                 */
+                if (swap) {         /* bytes B,G,R,A */
                     b = p;
                     g = p >> 8;
                     r = p >> 16;
+                } else {            /* bytes R,G,B,A */
+                    r = p;
+                    g = p >> 8;
+                    b = p >> 16;
                 }
             }
             dst[x] = rgb_to_pixel32(r, g, b);

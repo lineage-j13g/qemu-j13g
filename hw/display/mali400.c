@@ -1,0 +1,405 @@
+/*
+ * ARM Mali-400 MP1 GPU, register level only (no rendering).
+ *
+ * Enough of the GP, L2 cache, PMU, both MMUs and PP0 for the r4p1
+ * "mali-utgard" kernel driver (drivers/gpu/mali400/r4p1 in the j13g
+ * kernel) to probe, reset its cores, run its power management and accept
+ * jobs.  Jobs are not executed: a GP or PP start completes immediately, so
+ * GLES clients get no real output.  Layout (SC7727S, base 0x60000000):
+ *   +0x0000 GP       +0x1000 L2 cache   +0x2000 PMU
+ *   +0x3000 GP MMU   +0x4000 PP0 MMU    +0x8000 PP0 (mgmt at +0x1000)
+ * All interrupt sources share one line (SC8830 SPI 39).
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "hw/sysbus.h"
+#include "hw/irq.h"
+#include "migration/vmstate.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qom/object.h"
+#include "hw/arm/sc8830.h"
+
+/* GP */
+#define GP_CMD              0x20
+#define GP_INT_RAWSTAT      0x24
+#define GP_INT_CLEAR        0x28
+#define GP_INT_MASK         0x2c
+#define GP_INT_STAT         0x30
+#define GP_STATUS           0x68
+#define GP_VERSION          0x6c
+#define GP_CMD_START_VS     (1u << 0)
+#define GP_CMD_START_PLBU   (1u << 1)
+#define GP_CMD_RESET        (1u << 5)
+#define GP_CMD_FORCE_HANG   (1u << 6)
+#define GP_CMD_STOP_BUS     (1u << 9)
+#define GP_CMD_SOFT_RESET   (1u << 10)
+#define GP_IRQ_VS_END       (1u << 0)
+#define GP_IRQ_PLBU_END     (1u << 1)
+#define GP_IRQ_FORCE_HANG   (1u << 6)
+#define GP_IRQ_BUS_STOPPED  (1u << 12)
+#define GP_IRQ_RESET_DONE   (1u << 19)
+#define GP_STATUS_BUS_STOPPED 0x0004
+
+/* L2 cache */
+#define L2_VERSION          0x00
+#define L2_SIZE             0x04
+#define L2_STATUS           0x08
+
+/* PMU */
+#define PMU_POWER_UP        0x00
+#define PMU_POWER_DOWN      0x04
+#define PMU_STATUS          0x08
+#define PMU_INT_MASK        0x0c
+#define PMU_INT_RAWSTAT     0x10
+#define PMU_INT_CLEAR       0x18
+
+/* MMU */
+#define MMU_DTE_ADDR        0x00
+#define MMU_STATUS          0x04
+#define MMU_COMMAND         0x08
+#define MMU_INT_RAWSTAT     0x14
+#define MMU_INT_CLEAR       0x18
+#define MMU_INT_MASK        0x1c
+#define MMU_INT_STATUS      0x20
+#define MMU_ST_PAGING       (1u << 0)
+#define MMU_ST_STALL        (1u << 2)
+#define MMU_ST_IDLE         (1u << 3)
+#define MMU_ST_REPLAY_EMPTY (1u << 4)
+#define MMU_ST_STALL_NOT_ACTIVE (1u << 31)
+
+/* PP management (offsets inside the PP block) */
+#define PP_VERSION          0x1000
+#define PP_STATUS           0x1008
+#define PP_CTRL_MGMT        0x100c
+#define PP_INT_RAWSTAT      0x1020
+#define PP_INT_CLEAR        0x1024
+#define PP_INT_MASK         0x1028
+#define PP_INT_STATUS       0x102c
+#define PP_CTRL_STOP_BUS    (1u << 0)
+#define PP_CTRL_FORCE_RESET (1u << 5)
+#define PP_CTRL_START       (1u << 6)
+#define PP_CTRL_SOFT_RESET  (1u << 7)
+#define PP_IRQ_END_OF_FRAME (1u << 0)
+#define PP_IRQ_BUS_STOP     (1u << 5)
+#define PP_IRQ_RESET_DONE   (1u << 12)
+#define PP_STATUS_BUS_STOPPED (1u << 4)
+
+/* product IDs as decoded by mali_parse_product_info() */
+#define MALI400_GP_VERSION  0x0b070101
+#define MALI400_PP_VERSION  0xcd070101
+#define MALI400_L2_VERSION  0xcac20101
+#define MALI400_L2_SIZE     0x07120206  /* 128K, 4-way, 64B lines, 32-bit */
+
+#define BLK_GP      0x0000
+#define BLK_L2      0x1000
+#define BLK_PMU     0x2000
+#define BLK_GPMMU   0x3000
+#define BLK_PPMMU   0x4000
+#define BLK_PP      0x8000
+#define BLK_PP_END  0x9100
+
+OBJECT_DECLARE_SIMPLE_TYPE(Mali400State, MALI400)
+
+typedef struct MaliMmu {
+    uint32_t dte, status, rawstat, mask;
+} MaliMmu;
+
+struct Mali400State {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    qemu_irq irq;
+
+    uint32_t gp[0x100 / 4];
+    uint32_t gp_raw, gp_mask, gp_status;
+    uint32_t l2[0x200 / 4];
+    uint32_t pmu_status, pmu_raw, pmu_mask, pmu_regs[0x20 / 4];
+    MaliMmu mmu[2];
+    uint32_t pp[0x1100 / 4];
+    uint32_t pp_raw, pp_mask, pp_status;
+};
+
+static void mali_update_irq(Mali400State *s)
+{
+    bool level = (s->gp_raw & s->gp_mask) || (s->pp_raw & s->pp_mask) ||
+                 (s->pmu_raw & s->pmu_mask) ||
+                 (s->mmu[0].rawstat & s->mmu[0].mask) ||
+                 (s->mmu[1].rawstat & s->mmu[1].mask);
+
+    qemu_set_irq(s->irq, level);
+}
+
+static uint32_t mali_mmu_read(MaliMmu *m, hwaddr off)
+{
+    switch (off) {
+    case MMU_DTE_ADDR:   return m->dte;
+    case MMU_STATUS:     return m->status | MMU_ST_IDLE | MMU_ST_REPLAY_EMPTY;
+    case MMU_INT_RAWSTAT: return m->rawstat;
+    case MMU_INT_MASK:   return m->mask;
+    case MMU_INT_STATUS: return m->rawstat & m->mask;
+    default:             return 0;
+    }
+}
+
+static void mali_mmu_write(MaliMmu *m, hwaddr off, uint32_t val)
+{
+    switch (off) {
+    case MMU_DTE_ADDR:
+        m->dte = val & ~0xfffu;
+        break;
+    case MMU_COMMAND:
+        switch (val) {
+        case 0: m->status |= MMU_ST_PAGING; break;          /* ENABLE_PAGING */
+        case 1: m->status &= ~MMU_ST_PAGING; break;         /* DISABLE_PAGING */
+        case 2: m->status = (m->status | MMU_ST_STALL)      /* ENABLE_STALL */
+                            & ~MMU_ST_STALL_NOT_ACTIVE; break;
+        case 3: m->status = (m->status & ~MMU_ST_STALL)     /* DISABLE_STALL */
+                            | MMU_ST_STALL_NOT_ACTIVE; break;
+        case 6: m->dte = 0; m->status = MMU_ST_STALL_NOT_ACTIVE; /* HARD_RESET */
+                m->rawstat = 0; m->mask = 0; break;
+        default: break;                     /* ZAP_CACHE, PAGE_FAULT_DONE */
+        }
+        break;
+    case MMU_INT_RAWSTAT: m->rawstat |= val; break;
+    case MMU_INT_CLEAR:  m->rawstat &= ~val; break;
+    case MMU_INT_MASK:   m->mask = val; break;
+    default: break;
+    }
+}
+
+static uint64_t mali_read(void *opaque, hwaddr off, unsigned size)
+{
+    Mali400State *s = opaque;
+    hwaddr o;
+
+    if (off < BLK_L2) {
+        switch (off) {
+        case GP_INT_RAWSTAT: return s->gp_raw;
+        case GP_INT_MASK:    return s->gp_mask;
+        case GP_INT_STAT:    return s->gp_raw & s->gp_mask;
+        case GP_STATUS:      return s->gp_status;
+        case GP_VERSION:     return MALI400_GP_VERSION;
+        default:             return off < 0x100 ? s->gp[off / 4] : 0;
+        }
+    } else if (off < BLK_PMU) {
+        o = off - BLK_L2;
+        switch (o) {
+        case L2_VERSION: return MALI400_L2_VERSION;
+        case L2_SIZE:    return MALI400_L2_SIZE;
+        case L2_STATUS:  return 0;                       /* never busy */
+        default:         return o < 0x200 ? s->l2[o / 4] : 0;
+        }
+    } else if (off < BLK_GPMMU) {
+        o = off - BLK_PMU;
+        switch (o) {
+        case PMU_STATUS:      return s->pmu_status;
+        case PMU_INT_MASK:    return s->pmu_mask;
+        case PMU_INT_RAWSTAT: return s->pmu_raw;
+        default:              return o < 0x20 ? s->pmu_regs[o / 4] : 0;
+        }
+    } else if (off < BLK_PPMMU) {
+        return mali_mmu_read(&s->mmu[0], off - BLK_GPMMU);
+    } else if (off < BLK_PPMMU + 0x100) {
+        return mali_mmu_read(&s->mmu[1], off - BLK_PPMMU);
+    } else if (off >= BLK_PP && off < BLK_PP_END) {
+        o = off - BLK_PP;
+        switch (o) {
+        case PP_VERSION:     return MALI400_PP_VERSION;
+        case PP_STATUS:      return s->pp_status;
+        case PP_INT_RAWSTAT: return s->pp_raw;
+        case PP_INT_MASK:    return s->pp_mask;
+        case PP_INT_STATUS:  return s->pp_raw & s->pp_mask;
+        default:             return s->pp[o / 4];
+        }
+    }
+    return 0;
+}
+
+static void mali_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    Mali400State *s = opaque;
+    hwaddr o;
+
+    if (off < BLK_L2) {
+        switch (off) {
+        case GP_CMD:
+            if (val & (GP_CMD_RESET | GP_CMD_SOFT_RESET)) {
+                s->gp_status = 0;
+                s->gp_raw |= GP_IRQ_RESET_DONE;
+            }
+            if (val & GP_CMD_STOP_BUS) {
+                s->gp_status |= GP_STATUS_BUS_STOPPED;
+                s->gp_raw |= GP_IRQ_BUS_STOPPED;
+            }
+            if (val & GP_CMD_FORCE_HANG) {
+                s->gp_raw |= GP_IRQ_FORCE_HANG;
+            }
+            /* no geometry processor: job lists finish at once */
+            if (val & GP_CMD_START_VS) {
+                s->gp_raw |= GP_IRQ_VS_END;
+            }
+            if (val & GP_CMD_START_PLBU) {
+                s->gp_raw |= GP_IRQ_PLBU_END;
+            }
+            break;
+        case GP_INT_RAWSTAT: s->gp_raw |= val; break;
+        case GP_INT_CLEAR:   s->gp_raw &= ~val; break;
+        case GP_INT_MASK:    s->gp_mask = val; break;
+        default:
+            if (off < 0x100) {
+                s->gp[off / 4] = val;
+            }
+        }
+    } else if (off < BLK_PMU) {
+        o = off - BLK_L2;
+        if (o < 0x200) {
+            s->l2[o / 4] = val;     /* commands complete instantly */
+        }
+    } else if (off < BLK_GPMMU) {
+        o = off - BLK_PMU;
+        switch (o) {
+        case PMU_POWER_UP:
+            s->pmu_status &= ~val;
+            s->pmu_raw |= 1;
+            break;
+        case PMU_POWER_DOWN:
+            s->pmu_status |= val;
+            s->pmu_raw |= 1;
+            break;
+        case PMU_INT_MASK:  s->pmu_mask = val; break;
+        case PMU_INT_CLEAR: s->pmu_raw &= ~val; break;
+        default:
+            if (o < 0x20) {
+                s->pmu_regs[o / 4] = val;
+            }
+        }
+    } else if (off < BLK_PPMMU) {
+        mali_mmu_write(&s->mmu[0], off - BLK_GPMMU, val);
+    } else if (off < BLK_PPMMU + 0x100) {
+        mali_mmu_write(&s->mmu[1], off - BLK_PPMMU, val);
+    } else if (off >= BLK_PP && off < BLK_PP_END) {
+        o = off - BLK_PP;
+        switch (o) {
+        case PP_CTRL_MGMT:
+            if (val & PP_CTRL_SOFT_RESET) {
+                s->pp_status = 0;
+                s->pp_raw = PP_IRQ_RESET_DONE;  /* driver wants exactly this */
+            }
+            if (val & PP_CTRL_FORCE_RESET) {
+                s->pp_status = 0;
+                s->pp_raw = 0;
+            }
+            if (val & PP_CTRL_STOP_BUS) {
+                s->pp_status |= PP_STATUS_BUS_STOPPED;
+                s->pp_raw |= PP_IRQ_BUS_STOP;
+            }
+            if (val & PP_CTRL_START) {
+                s->pp_raw |= PP_IRQ_END_OF_FRAME;   /* no renderer */
+            }
+            break;
+        case PP_INT_RAWSTAT: s->pp_raw |= val; break;
+        case PP_INT_CLEAR:   s->pp_raw &= ~val; break;
+        case PP_INT_MASK:    s->pp_mask = val; break;
+        default:
+            s->pp[o / 4] = val;
+        }
+    } else {
+        qemu_log_mask(LOG_UNIMP, "mali400: write 0x%" HWADDR_PRIx "\n", off);
+    }
+    mali_update_irq(s);
+}
+
+static const MemoryRegionOps mali_ops = {
+    .read = mali_read,
+    .write = mali_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void mali_reset(DeviceState *dev)
+{
+    Mali400State *s = MALI400(dev);
+
+    memset(s->gp, 0, sizeof(s->gp));
+    memset(s->l2, 0, sizeof(s->l2));
+    memset(s->pp, 0, sizeof(s->pp));
+    memset(s->pmu_regs, 0, sizeof(s->pmu_regs));
+    s->gp_raw = s->gp_mask = s->gp_status = 0;
+    s->pp_raw = s->pp_mask = s->pp_status = 0;
+    s->pmu_status = 0;      /* all domains powered up */
+    s->pmu_raw = s->pmu_mask = 0;
+    for (int i = 0; i < 2; i++) {
+        s->mmu[i] = (MaliMmu){ .status = MMU_ST_STALL_NOT_ACTIVE };
+    }
+}
+
+static void mali_init(Object *obj)
+{
+    Mali400State *s = MALI400(obj);
+
+    memory_region_init_io(&s->iomem, obj, &mali_ops, s, TYPE_MALI400, 0x10000);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+}
+
+static const VMStateDescription vmstate_mali_mmu = {
+    .name = "mali400-mmu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(dte, MaliMmu),
+        VMSTATE_UINT32(status, MaliMmu),
+        VMSTATE_UINT32(rawstat, MaliMmu),
+        VMSTATE_UINT32(mask, MaliMmu),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_mali = {
+    .name = TYPE_MALI400,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(gp, Mali400State, 0x100 / 4),
+        VMSTATE_UINT32(gp_raw, Mali400State),
+        VMSTATE_UINT32(gp_mask, Mali400State),
+        VMSTATE_UINT32(gp_status, Mali400State),
+        VMSTATE_UINT32_ARRAY(l2, Mali400State, 0x200 / 4),
+        VMSTATE_UINT32(pmu_status, Mali400State),
+        VMSTATE_UINT32(pmu_raw, Mali400State),
+        VMSTATE_UINT32(pmu_mask, Mali400State),
+        VMSTATE_UINT32_ARRAY(pmu_regs, Mali400State, 0x20 / 4),
+        VMSTATE_STRUCT_ARRAY(mmu, Mali400State, 2, 1, vmstate_mali_mmu, MaliMmu),
+        VMSTATE_UINT32_ARRAY(pp, Mali400State, 0x1100 / 4),
+        VMSTATE_UINT32(pp_raw, Mali400State),
+        VMSTATE_UINT32(pp_mask, Mali400State),
+        VMSTATE_UINT32(pp_status, Mali400State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void mali_class_init(ObjectClass *klass, void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    device_class_set_legacy_reset(dc, mali_reset);
+    dc->vmsd = &vmstate_mali;
+    dc->desc = "ARM Mali-400 MP1 (register level, no rendering)";
+}
+
+static const TypeInfo mali_info = {
+    .name = TYPE_MALI400,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(Mali400State),
+    .instance_init = mali_init,
+    .class_init = mali_class_init,
+};
+
+static void mali_register_types(void)
+{
+    type_register_static(&mali_info);
+}
+
+type_init(mali_register_types)

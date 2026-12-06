@@ -82,7 +82,7 @@
 #define SC8830_UART1_BASE       0x70100000
 #define SC8830_UART2_BASE       0x70200000
 #define SC8830_UART3_BASE       0x70300000
-#define SC8830_I2C0_BASE        0x70500000
+#define SC8830_I2C0_BASE        0x70500000   /* I2C0..4, 1M apart */
 #define SC8830_SPI0_BASE        0x70a00000
 #define SC8830_APBCKG_BASE      0x71200000
 #define SC8830_APBREG_BASE      0x71300000
@@ -93,7 +93,10 @@
 #define SC8830_IRQ_UART1        3
 #define SC8830_IRQ_UART2        4
 #define SC8830_IRQ_UART3        5
-#define SC8830_IRQ_I2C0         11
+#define SC8830_IRQ_I2C0         11   /* I2C1..3 = 12..14 */
+#define SC8830_IRQ_GPIO         35
+#define SC8830_IRQ_GPU          39   /* Mali GP/PP/MMU, one line */
+#define SC8830_IRQ_SIPC_CPW     68   /* CP (W modem) -> AP smsg doorbell */
 #define SC8830_IRQ_AONTMR0      28   /* CPU0 local timer  (GPTIMER0 t0) */
 #define SC8830_IRQ_APTMR0       29   /* CPU1 local timer  (APTIMER0 t0) */
 #define SC8830_IRQ_ADI          38   /* analog die (SC2723S) interrupts */
@@ -116,6 +119,12 @@
 #define TYPE_SPRD_HWLOCK    "sprd-hwspinlock"
 #define TYPE_SPRD_ADI       "sprd-adi"
 #define TYPE_SPRD_DISPC     "sprd-dispc"
+#define TYPE_SPRD_GPIO      "sprd-gpio"
+#define TYPE_SPRD_I2C       "sprd-i2c"
+#define TYPE_J13G_I2C_REGS  "j13g-i2c-regs"
+#define TYPE_ZINITIX_BT432  "zinitix-bt432"
+#define TYPE_MALI400        "mali400-mp1"
+#define TYPE_SPRD_CP_SIPC   "sprd-cp-sipc"
 
 #include "hw/qdev-core.h"
 

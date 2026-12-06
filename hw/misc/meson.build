@@ -152,4 +152,4 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
 
 # HPPA devices
 system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
-system_ss.add(when: 'CONFIG_SPRD_SC8830', if_true: files('sprd_glb.c', 'sprd_adi.c'))
+system_ss.add(when: 'CONFIG_SPRD_SC8830', if_true: files('sprd_glb.c', 'sprd_adi.c', 'sprd_cp_sipc.c'))

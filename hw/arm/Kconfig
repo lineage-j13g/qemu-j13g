@@ -645,6 +645,8 @@ config ARMSSE
 config SPRD_SC8830
     bool
     select PTIMER
+    select I2C
+    select BITBANG_I2C
 
 config J13G
     bool
