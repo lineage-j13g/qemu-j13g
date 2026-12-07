@@ -135,10 +135,33 @@ static uint64_t sprd_adi_slave_read(void *opaque, hwaddr off, unsigned size)
     return sprd_ana_read(opaque, off);
 }
 
+/* Debug: SPRD_REGLOG=<file> logs every guest register write (ADI/PMIC here,
+ * global register blocks in sprd_glb.c) as "<ns> <block> <offset> <value>". */
+FILE *sprd_reglog_file(void);
+FILE *sprd_reglog_file(void)
+{
+    static FILE *f;
+    static bool init;
+
+    if (!init) {
+        const char *p = getenv("SPRD_REGLOG");
+        init = true;
+        f = p ? fopen(p, "w") : NULL;
+    }
+    return f;
+}
+
 static void sprd_adi_slave_write(void *opaque, hwaddr off, uint64_t val,
                                  unsigned size)
 {
     SprdAdiState *s = opaque;
+    FILE *lf = sprd_reglog_file();
+
+    if (lf) {
+        fprintf(lf, "%" PRId64 " adi %03x %04x\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), (unsigned)(off & 0xffc),
+                (unsigned)(val & 0xffff));
+    }
 
     off &= 0xffc;
     if (off == ANA_RTC_SEC) {

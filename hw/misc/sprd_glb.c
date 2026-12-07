@@ -24,6 +24,7 @@
 #include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 #include "hw/arm/sc8830.h"
 
@@ -48,6 +49,15 @@ static const SprdRegQuirk sprd_reg_quirks[] = {
      * make it assume the SCX35 alpha tape-out and apply its workarounds.
      */
     { "aonapb", 0x00fc, 0, 0x8730b000 },
+    /*
+     * PLL configuration as S-Boot leaves it on a real SM-J100H (values from
+     * the stock kernel's pm_print dump).  With zeros the clock driver reports
+     * a 0 Hz CPU clock, cpufreq's ->get() fails and no governor ever runs.
+     */
+    { "aonapb", 0x3000, 0, 0x031000fa },     /* MPLL_CFG  (1200 MHz) */
+    { "aonapb", 0x3004, 0, 0x03100029 },     /* DPLL_CFG */
+    { "aonapb", 0x3070, 0, 0x2762746e },     /* MPLL_CFG1 */
+    { "aonapb", 0x3074, 0, 0xc4ec445e },     /* DPLL_CFG1 */
     /*
      * DSI host (Synopsys DWC MIPI-DSI 1.21a, sprdfb/dsi_1_21a): VERSION @0x00
      * must match on every re-init (TWRP blanks/unblanks the panel);
@@ -183,10 +193,19 @@ static uint64_t sprd_regs_read(void *opaque, hwaddr off, unsigned size)
     return v;
 }
 
+FILE *sprd_reglog_file(void);
+
 static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
                             unsigned size)
 {
     SprdRegsState *s = opaque;
+    FILE *lf = sprd_reglog_file();
+
+    if (lf) {
+        fprintf(lf, "%" PRId64 " %s %05x %08x\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), s->kind ? s->kind : "?",
+                (unsigned)off, (unsigned)val);
+    }
 
     const SprdRegQuirk *q;
 
