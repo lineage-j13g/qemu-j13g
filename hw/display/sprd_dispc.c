@@ -203,13 +203,12 @@ static void sprd_dispc_reset(DeviceState *dev)
     if (s->boot_fb) {
         /*
          * S-Boot hands over with the panel lit and layer OSD1 scanning a
-         * 32bpp frame.  The frame address is the stock kernel's reserved
-         * framebuffer; the address S-Boot itself uses is still to be read
-         * from a phone.
+         * 16bpp RGB565 frame (seen on a phone: 32bpp data came out doubled
+         * and in false colours), at the address it passes as lcd_base.
          */
         s->regs[R_CTRL / 4] = 1;
         s->regs[R_SIZE_XY / 4] = DEFAULT_H << 16 | DEFAULT_W;
-        s->regs[R_OSD_CTRL / 4] = 1 << 15 | 3 << 4 | 1;
+        s->regs[R_OSD_CTRL / 4] = 2 << 8 | 5 << 4 | 1 << 2 | 1;
         s->regs[R_OSD_BASE / 4] = s->boot_fb;
         s->regs[R_OSD_SIZE / 4] = DEFAULT_H << 16 | DEFAULT_W;
         s->regs[R_OSD_PITCH / 4] = DEFAULT_W;
