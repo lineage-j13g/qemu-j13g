@@ -259,7 +259,8 @@ static void sprd_wdg_update(SprdAdiState *s)
                     *sprd_ana(s, ANA_WDG_LOAD_L);
 
     /* the "new version" bit is needed for the reset output to work */
-    if ((ctrl & WDG_CNT_EN) && (ctrl & WDG_RST_EN) && (ctrl & WDG_NEW_VER)) {
+    if ((ctrl & WDG_CNT_EN) && (ctrl & WDG_RST_EN) && (ctrl & WDG_NEW_VER) &&
+        (s->ana[0x800 >> 2] & 4) && (s->ana[0x808 >> 2] & 4)) {  /* clocks */
         timer_mod(s->wdg_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   muldiv64(load, NANOSECONDS_PER_SECOND, 32768));
     } else {
