@@ -175,10 +175,10 @@ static void j13g_keys_event(DeviceState *dev, QemuConsole *src,
         qemu_set_irq(s->line[J13G_KEY_VOLUP], down);
         break;
     case Q_KEY_CODE_VOLUMEDOWN:
-        qemu_set_irq(s->line[J13G_KEY_VOLDOWN], !down);
+        qemu_set_irq(s->line[J13G_KEY_VOLDOWN], down);
         break;
     case Q_KEY_CODE_POWER:
-        qemu_set_irq(s->line[J13G_KEY_POWER], !down);
+        qemu_set_irq(s->line[J13G_KEY_POWER], down);
         break;
     case Q_KEY_CODE_F12:
         qemu_set_irq(s->line[J13G_KEY_FLIP], !down);

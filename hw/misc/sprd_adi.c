@@ -395,7 +395,8 @@ static void sprd_adi_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->slave);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), sprd_eic_set, "eic", ANA_EIC_NR);
-    s->eic_in = 0xffff & ~(1u << 0);    /* keys released, no charger (EIC 0) */
+    /* no charger (EIC 0); power (2) and volume down (10) read 0 at rest */
+    s->eic_in = 0xffff & ~(1u << 0 | 1u << 2 | 1u << 10);
     for (int n = 0; n < ANA_EIC_NR; n++) {
         s->eic_ref[n].s = s;
         s->eic_ref[n].n = n;

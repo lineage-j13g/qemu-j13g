@@ -48,7 +48,7 @@ static const SprdRegQuirk sprd_reg_quirks[] = {
      * (0x8730b000, mask 0xfffff000) for the scx30g "t-shark" family; 0 would
      * make it assume the SCX35 alpha tape-out and apply its workarounds.
      */
-    { "aonapb", 0x00fc, 0, 0x8730b000 },
+    { "aonapb", 0x00fc, 0, 0x8730b001 },
     /*
      * PLL configuration as S-Boot leaves it on a real SM-J100H (values from
      * the stock kernel's pm_print dump).  With zeros the clock driver reports
