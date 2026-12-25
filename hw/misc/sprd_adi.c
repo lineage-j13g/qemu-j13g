@@ -29,6 +29,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qapi/visitor.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "migration/vmstate.h"
@@ -113,7 +114,81 @@ struct SprdAdiState {
     QEMUTimer *eic_timer[ANA_EIC_NR];
     struct { struct SprdAdiState *s; int n; } eic_ref[ANA_EIC_NR];
     QEMUTimer *wdg_timer;
+
+    /* battery; tests change these with qom-set */
+    uint16_t adc_thm;       /* thermistor reading, ADC channel 1 */
+    uint16_t fgu_volt;      /* fuel gauge voltage reading */
+    uint16_t fgu_curt;      /* fuel gauge current reading, 8192 is zero */
+    bool chg_stop;          /* the charger is held off: the phone discharges */
+    uint16_t fgu_user;      /* survives a reset */
+    int32_t cc_base;        /* charge counter when it was last rebased */
+    int64_t cc_time;
 };
+
+#define ANA_EFS_DATA    0x204
+#define ANA_EFS_BLOCK   0x20c
+#define ANA_EFS_STATUS  0x214
+#define ANA_FGU_START   0x500
+#define ANA_FGU_VOLT    0x520
+#define ANA_FGU_CURT    0x52c
+#define ANA_FGU_SETH    0x550
+#define ANA_FGU_SETL    0x554
+#define ANA_FGU_CCH     0x568
+#define ANA_FGU_CCL     0x56c
+#define ANA_FGU_USER_SET 0x5a0
+#define ANA_FGU_USER_CLR 0x5a4
+#define ANA_FGU_USER_ST 0x5a8
+#define FGU_IDLE_CURT   (8192 - 963)    /* 300 mA out of the battery */
+
+/* one-time memory of a phone, as the vendor kernel logged it */
+static uint8_t sprd_efuse(unsigned block)
+{
+    switch (block & 0x1f) {
+    case 12: return (uint8_t)~0x33;
+    case 13: return (uint8_t)~0x01;
+    case 14: return (uint8_t)~0x3a;
+    default: return 0xff;
+    }
+}
+
+static uint16_t sprd_fgu_curt(SprdAdiState *s)
+{
+    return s->chg_stop ? FGU_IDLE_CURT : s->fgu_curt;
+}
+
+/* two samples a second, summed */
+static int32_t sprd_fgu_count(SprdAdiState *s)
+{
+    int64_t ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) - s->cc_time;
+
+    return s->cc_base + (int64_t)(sprd_fgu_curt(s) - 8192) * ms / 500;
+}
+
+static void sprd_fgu_rebase(SprdAdiState *s, int32_t count)
+{
+    s->cc_base = count;
+    s->cc_time = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+}
+
+static void sprd_chg_stop(void *opaque, int n, int level)
+{
+    SprdAdiState *s = opaque;
+
+    sprd_fgu_rebase(s, sprd_fgu_count(s));
+    s->chg_stop = level;
+}
+
+static void sprd_fgu_curt_set(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    SprdAdiState *s = opaque;
+    uint16_t val;
+
+    if (visit_type_uint16(v, name, &val, errp)) {
+        sprd_fgu_rebase(s, sprd_fgu_count(s));
+        s->fgu_curt = val;
+    }
+}
 
 static uint16_t *sprd_ana(SprdAdiState *s, uint32_t off)
 {
@@ -208,11 +283,27 @@ static uint16_t sprd_ana_read(SprdAdiState *s, uint32_t off)
     case ANA_ADC_DAT:
         switch (s->ana[ANA_ADC_CH_CFG >> 2] & 0x1f) {
         case 0:  return 0x0180; /* BAT_DET: battery present */
-        case 1:  return 0x0600; /* BAT_THM: about room temperature */
+        case 1:  return s->adc_thm; /* BAT_THM */
         case 2:  return 0x0580; /* THM_XO */
         case 3:  return 0x0610; /* AP_THM */
         default: return 0x0700; /* mid-scale (~3.8 V on VBATSENSE) */
         }
+    case ANA_EFS_DATA:
+        return sprd_efuse(s->ana[ANA_EFS_BLOCK >> 2]);
+    case ANA_EFS_STATUS:
+        return 0;
+    case ANA_FGU_VOLT:
+        /* 0xffff: broken, never the same value twice */
+        return s->fgu_volt == 0xffff ? s->ana[ANA_FGU_VOLT >> 2]++
+                                     : s->fgu_volt;
+    case ANA_FGU_CURT:
+        return sprd_fgu_curt(s);
+    case ANA_FGU_CCH:
+        return (uint32_t)sprd_fgu_count(s) >> 16;
+    case ANA_FGU_CCL:
+        return sprd_fgu_count(s);
+    case ANA_FGU_USER_ST:
+        return s->fgu_user;
     case ANA_INT_RAW:
         return sprd_ana_int_raw(s);
     case ANA_INT_MSK:
@@ -311,6 +402,18 @@ static void sprd_adi_slave_write(void *opaque, hwaddr off, uint64_t val,
     case ANA_INT_RAW: case ANA_INT_MSK:
     case ANA_CHIP_ID_LOW: case ANA_CHIP_ID_HI:
         return;                                     /* read only */
+    case ANA_FGU_START:
+        if (val & 1) {
+            sprd_fgu_rebase(s, (uint32_t)s->ana[ANA_FGU_SETH >> 2] << 16 |
+                               s->ana[ANA_FGU_SETL >> 2]);
+        }
+        return;
+    case ANA_FGU_USER_SET:
+        s->fgu_user |= val;
+        return;
+    case ANA_FGU_USER_CLR:
+        s->fgu_user &= ~val;
+        return;
     case ANA_EIC_IC:
         s->ana[ANA_EIC_RIS >> 2] &= ~val;
         sprd_ana_update_irq(s);
@@ -395,6 +498,18 @@ static void sprd_adi_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->slave);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), sprd_eic_set, "eic", ANA_EIC_NR);
+    qdev_init_gpio_in_named(DEVICE(obj), sprd_chg_stop, "chg-stop", 1);
+    /* readings from the vendor kernel's log on a phone: 24.9 C, 3611 mV */
+    s->adc_thm = 1639;
+    s->fgu_volt = 0x9d6;
+    s->fgu_curt = 0x240b;
+    s->fgu_user = 0xffff;
+    object_property_add_uint16_ptr(obj, "adc-thm", &s->adc_thm,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint16_ptr(obj, "fgu-volt", &s->fgu_volt,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add(obj, "fgu-curt", "uint16", NULL, sprd_fgu_curt_set,
+                        NULL, s);
     /* no charger (EIC 0); power (2) and volume down (10) read 0 at rest */
     s->eic_in = 0xffff & ~(1u << 0 | 1u << 2 | 1u << 10);
     for (int n = 0; n < ANA_EIC_NR; n++) {

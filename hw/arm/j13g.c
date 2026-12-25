@@ -34,6 +34,7 @@
 #include "hw/arm/boot.h"
 #include "hw/cpu/a15mpcore.h"
 #include "hw/misc/unimp.h"
+#include "hw/core/split-irq.h"
 #include "hw/sd/sdhci.h"
 #include "hw/sd/sd.h"
 #include "hw/i2c/i2c.h"
@@ -244,6 +245,8 @@ static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
 #define J13G_GPIO_TSP_INT       82      /* bt432_ts "gpios" */
 #define J13G_GPIO_MUIC_SDA      150     /* i2c_gpio@2 */
 #define J13G_GPIO_MUIC_SCL      151
+#define J13G_GPIO_CHG_INT       153     /* SM5701 nINT */
+#define J13G_GPIO_CHG_STOP      215     /* SM5701 nCHGEN */
 #define J13G_GPIO_SD_DET        71      /* T_FLASH_DET */
 #define J13G_GPIO_HW_REV2       166     /* HW_REV1 is 169, HW_REV0 170 */
 #define J13G_GPIO_FLIP          167     /* DETECT_FLIPCOVER, hall IC U504 */
@@ -257,6 +260,10 @@ static I2CSlave *j13g_i2c_regs(I2CBus *bus, uint8_t addr, const char *init,
     if (init) {
         qdev_prop_set_string(dev, "init", init);
     }
+    if (addr == 0x49) {
+        qdev_prop_set_uint8(dev, "off-reg", 0x07);      /* STATUS2 */
+        qdev_prop_set_uint8(dev, "off-mask", 0x08);     /* CHGON */
+    }
     qdev_prop_set_bit(dev, "word", word);
     qdev_realize_and_unref(dev, BUS(bus), &error_fatal);
     i2c_slave_set_address(I2C_SLAVE(dev), addr);
@@ -268,10 +275,10 @@ static I2CSlave *j13g_i2c_regs(I2CBus *bus, uint8_t addr, const char *init,
  * i2c0 holds only the camera sensor, which is probed when the camera
  * opens; it stays empty (transfers NACK).
  */
-static void j13g_i2c(DeviceState *gic, DeviceState *gpio)
+static void j13g_i2c(DeviceState *gic, DeviceState *gpio, DeviceState *adi)
 {
     I2CBus *bus[4];
-    DeviceState *dev;
+    DeviceState *dev, *chg;
 
     for (int i = 0; i < 4; i++) {
         dev = j13g_sysbus(TYPE_SPRD_I2C, SC8830_I2C0_BASE + i * 0x100000,
@@ -292,8 +299,24 @@ static void j13g_i2c(DeviceState *gic, DeviceState *gpio)
     j13g_i2c_regs(bus[2], 0x1d, "0f=41,23=04,27=0f,2d=40", false);
     j13g_i2c_regs(bus[2], 0x60, NULL, true);
 
-    /* i2c3: SM5701 charger/flash MFD @0x49 (no cable, battery present) */
-    j13g_i2c_regs(bus[3], 0x49, NULL, false);
+    /*
+     * i2c3: SM5701 charger/flash MFD @0x49, with the registers a phone had
+     * after its boot loader, on a USB cable.  nCHGEN high turns CHGON off
+     * and makes the battery discharge.
+     */
+    chg = DEVICE(j13g_i2c_regs(bus[3], 0x49,
+                 "03=63,04=fc,05=ff,06=24,07=08,08=00,09=e4,0a=51,0b=00,"
+                 "0c=23,0d=13,0e=0f,0f=1f,10=94,11=15,12=09,13=08,14=05,"
+                 "15=08", false));
+    object_property_add_const_link(qdev_get_machine(), "charger", OBJECT(chg));
+    dev = qdev_new(TYPE_SPLIT_IRQ);
+    qdev_prop_set_uint32(dev, "num-lines", 2);
+    qdev_realize_and_unref(dev, NULL, &error_fatal);
+    qdev_connect_gpio_out(gpio, J13G_GPIO_CHG_STOP, qdev_get_gpio_in(dev, 0));
+    qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in_named(chg, "off", 0));
+    qdev_connect_gpio_out(dev, 1, qdev_get_gpio_in_named(adi, "chg-stop", 0));
+    qdev_connect_gpio_out_named(chg, "int", 0,
+                                qdev_get_gpio_in(gpio, J13G_GPIO_CHG_INT));
 
     /*
      * SM5504 MUIC @0x14 on the bit-banged i2c_gpio@2 (SDA GPIO 150, SCL
@@ -489,7 +512,7 @@ static void j13g_init(MachineState *machine)
                           qdev_get_gpio_in(gpio, J13G_GPIO_FLIP));
     qdev_realize_and_unref(dev, NULL, &error_fatal);
 
-    j13g_i2c(gic, gpio);
+    j13g_i2c(gic, gpio, adi);
 
     /* 8c. Mali-400 MP1 (register level: the driver probes, nothing renders) */
     j13g_sysbus(TYPE_MALI400, SC8830_MALI_BASE, gic, SC8830_IRQ_GPU);

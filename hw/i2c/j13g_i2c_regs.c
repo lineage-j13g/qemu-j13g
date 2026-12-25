@@ -16,6 +16,8 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
+#include "hw/irq.h"
 #include "hw/i2c/i2c.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -34,6 +36,9 @@ struct J13gI2cRegsState {
     bool have_ptr;          /* first byte of this write selected ptr */
     bool word;
     char *init;
+    uint8_t off_reg, off_mask;  /* bits that read 0 while "off" is high */
+    bool off;
+    qemu_irq irq;               /* low after a poke, until register 0 is read */
 };
 
 static unsigned j13g_i2c_regs_span(J13gI2cRegsState *s)
@@ -69,6 +74,13 @@ static uint8_t j13g_i2c_regs_recv(I2CSlave *i2c)
 {
     J13gI2cRegsState *s = J13G_I2C_REGS(i2c);
     uint8_t v = s->regs[s->ptr];
+
+    if (s->ptr == 0) {
+        qemu_irq_raise(s->irq);
+    }
+    if (s->off && s->ptr == s->off_reg) {
+        v &= ~s->off_mask;
+    }
 
     s->ptr = (s->ptr + 1) % j13g_i2c_regs_span(s);
     return v;
@@ -111,9 +123,36 @@ static void j13g_i2c_regs_realize(DeviceState *dev, Error **errp)
     }
 }
 
+static void j13g_i2c_regs_off(void *opaque, int n, int level)
+{
+    J13G_I2C_REGS(opaque)->off = level;
+}
+
+/* "poke": 0xRRVV sets register RR to VV, for tests */
+static void j13g_i2c_regs_poke(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    uint16_t val;
+
+    if (visit_type_uint16(v, name, &val, errp)) {
+        J13G_I2C_REGS(obj)->regs[val >> 8] = val;
+        qemu_irq_lower(J13G_I2C_REGS(obj)->irq);
+    }
+}
+
+static void j13g_i2c_regs_init(Object *obj)
+{
+    qdev_init_gpio_in_named(DEVICE(obj), j13g_i2c_regs_off, "off", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &J13G_I2C_REGS(obj)->irq, "int", 1);
+    object_property_add(obj, "poke", "uint16", NULL, j13g_i2c_regs_poke,
+                        NULL, NULL);
+}
+
 static Property j13g_i2c_regs_props[] = {
     DEFINE_PROP_BOOL("word", J13gI2cRegsState, word, false),
     DEFINE_PROP_STRING("init", J13gI2cRegsState, init),
+    DEFINE_PROP_UINT8("off-reg", J13gI2cRegsState, off_reg, 0),
+    DEFINE_PROP_UINT8("off-mask", J13gI2cRegsState, off_mask, 0),
     DEFINE_PROP_END_OF_LIST(),
 };
 
@@ -149,6 +188,7 @@ static const TypeInfo j13g_i2c_regs_info = {
     .name = TYPE_J13G_I2C_REGS,
     .parent = TYPE_I2C_SLAVE,
     .instance_size = sizeof(J13gI2cRegsState),
+    .instance_init = j13g_i2c_regs_init,
     .class_init = j13g_i2c_regs_class_init,
 };
 

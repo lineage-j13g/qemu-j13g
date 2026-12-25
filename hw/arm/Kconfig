@@ -652,6 +652,7 @@ config J13G
     bool
     default y
     depends on TCG && ARM
+    select SPLIT_IRQ
     select A15MPCORE
     select ARM_GIC
     select SDHCI
