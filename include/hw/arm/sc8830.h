@@ -95,6 +95,7 @@
 #define SC8830_IRQ_UART3        5
 #define SC8830_IRQ_I2C0         11   /* I2C1..3 = 12..14 */
 #define SC8830_IRQ_GPIO         35
+#define SC8830_IRQ_KPD          36   /* matrix keypad */
 #define SC8830_IRQ_GPU          39   /* Mali GP/PP/MMU, one line */
 #define SC8830_IRQ_SIPC_CPW     68   /* CP (W modem) -> AP smsg doorbell */
 #define SC8830_IRQ_AONTMR0      28   /* CPU0 local timer  (GPTIMER0 t0) */
@@ -125,6 +126,15 @@
 #define TYPE_ZINITIX_BT432  "zinitix-bt432"
 #define TYPE_MALI400        "mali400-mp1"
 #define TYPE_SPRD_CP_SIPC   "sprd-cp-sipc"
+#define TYPE_SPRD_INTC      "sprd-intc"
+#define TYPE_SPRD_KEYPAD    "sprd-keypad"
+#define TYPE_J13G_KEYS      "j13g-keys"
+
+/* output lines of j13g-keys */
+enum {
+    J13G_KEY_HOME, J13G_KEY_VOLUP, J13G_KEY_VOLDOWN, J13G_KEY_POWER,
+    J13G_KEY_FLIP, J13G_KEY_COUNT
+};
 
 #include "hw/qdev-core.h"
 

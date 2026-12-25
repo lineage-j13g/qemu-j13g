@@ -11,7 +11,7 @@
  *   0x18 CTL0..0x20 CTL2, 0x24 CLKD0, 0x28 CLKD1  (stored, ignored)
  *   0x2C STS2    masked interrupt status (raw & IEN)
  * Interrupt bits: 0 RX FIFO full (>= watermark), 1 TX FIFO empty,
- * 13 RX timeout.  Transmission is instantaneous, so the TX FIFO is always
+ * 13 RX timeout, 15 TX over (shift register empty).  Transmission is instantaneous, so the TX FIFO is always
  * empty and TX count always reads 0.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -47,6 +47,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SprdUartState, SPRD_UART)
 #define INT_RX_FULL     (1 << 0)
 #define INT_TX_EMPTY    (1 << 1)
 #define INT_RX_TIMEOUT  (1 << 13)
+#define STS_TX_OVER     (1 << 15)   /* polled by Linux's earlycon */
 
 struct SprdUartState {
     SysBusDevice parent_obj;
@@ -64,7 +65,7 @@ struct SprdUartState {
 
 static uint32_t sprd_uart_raw(SprdUartState *s)
 {
-    uint32_t raw = INT_TX_EMPTY;
+    uint32_t raw = INT_TX_EMPTY | STS_TX_OVER;
     /* CTL2[6:0] is the RX FIFO watermark; treat 0 as 1 */
     uint32_t wm = s->ctl[2] & 0x7f;
 

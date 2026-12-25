@@ -16,6 +16,8 @@
  *     -kernel zImage -dtb sprd-scx35_j13g_rev02.dtb -initrd ramdisk.cpio.gz \
  *     -drive if=sd,index=0,format=raw,file=emmc.img \
  *     -serial stdio -append "console=ttyS1,115200n8"
+ * Interrupt mirror test: add -global sprd-intc.strict=on
+ * Keys: monitor "sendkey home|volumeup|volumedown|power"; F12 = flip cover
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -67,10 +69,8 @@ static const J13gRegBlock j13g_reg_blocks[] = {
     { "pub",     SC8830_PUB_BASE,     0x10000 },
     { "audio",   SC8830_AUDIO_BASE,   0x2000 },
     { "i2c-aon", SC8830_I2C_AON_BASE, 0x1000 },
-    { "int",     SC8830_INT_BASE,     0x1000 },
     { "eic",     SC8830_EIC_BASE,     0x1000 },
     { "efuse",   SC8830_EFUSE_BASE,   0x1000 },
-    { "kpd",     SC8830_KPD_BASE,     0x1000 },
     { "pwm",     SC8830_PWM_BASE,     0x1000 },
     { "wdg",     SC8830_WDG_BASE,     0x1000 },
     { "pin",     SC8830_PIN_BASE,     0x1000 },
@@ -85,22 +85,24 @@ static const J13gRegBlock j13g_reg_blocks[] = {
     { "mmckg",   SC8830_MMCKG_BASE,   0x1000 },
     { "apbckg",  SC8830_APBCKG_BASE,  0x1000 },
     { "apbreg",  SC8830_APBREG_BASE,  0x10000 },
-    { "intc0",   SC8830_INTC0_BASE,           0x1000 },
-    { "intc1",   SC8830_INTC0_BASE + 0x100000, 0x1000 },
-    { "intc2",   SC8830_INTC0_BASE + 0x200000, 0x1000 },
-    { "intc3",   SC8830_INTC0_BASE + 0x300000, 0x1000 },
 };
 
 static struct arm_boot_info j13g_binfo;
 
 /*
- * QEMU's ARM loader puts the initrd (and the DTB after it) at
- * loader_start + 128M.  On j13g that is 0x88000000, the CP modem area the
- * DTS marks no-map, so Linux could not read either.  Start the loader
- * window above the modem carve-out instead (S-Boot itself uses ~0x855xxxxx),
- * then put the real DDR base back into the /memory node.
+ * Boot layout: the same as S-Boot's.  The kernel goes to the start of DDR,
+ * which matters to kernels that work out their own load address (4.19's
+ * AUTO_ZRELADDR rounds the PC down to 128 MiB), and the initrd goes to
+ * 0x85500000.  QEMU's loader puts an initrd at half of the RAM size it is
+ * told about, so tell it about twice that offset; j13g_modify_dtb() then
+ * writes the real size into the device tree.
  */
-#define J13G_LOADER_OFFSET  0x0a000000
+#define J13G_INITRD_OFFSET  0x05500000
+
+static uint32_t j13g_ram_size;
+
+/* framebuffer area reserved by the stock device tree */
+#define J13G_BOOT_FB        0x9effc000
 
 static void j13g_modify_dtb(const struct arm_boot_info *info, void *fdt)
 {
@@ -108,7 +110,7 @@ static void j13g_modify_dtb(const struct arm_boot_info *info, void *fdt)
                                             (uint64_t)info->loader_start);
 
     qemu_fdt_setprop_sized_cells(fdt, node, "reg",
-                                 1, SC8830_DDR_BASE, 1, info->ram_size);
+                                 1, SC8830_DDR_BASE, 1, j13g_ram_size);
 }
 
 /*
@@ -242,6 +244,9 @@ static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
 #define J13G_GPIO_TSP_INT       82      /* bt432_ts "gpios" */
 #define J13G_GPIO_MUIC_SDA      150     /* i2c_gpio@2 */
 #define J13G_GPIO_MUIC_SCL      151
+#define J13G_GPIO_SD_DET        71      /* T_FLASH_DET */
+#define J13G_GPIO_HW_REV2       166     /* HW_REV1 is 169, HW_REV0 170 */
+#define J13G_GPIO_FLIP          167     /* DETECT_FLIPCOVER, hall IC U504 */
 #define J13G_GPIO_PANEL_ESD     236     /* gen-panel-esd-gpio, active high */
 
 static I2CSlave *j13g_i2c_regs(I2CBus *bus, uint8_t addr, const char *init,
@@ -311,7 +316,7 @@ static void j13g_init(MachineState *machine)
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *iram0 = g_new(MemoryRegion, 1);
     MemoryRegion *iram1 = g_new(MemoryRegion, 1);
-    DeviceState *gic, *dev, *gpio;
+    DeviceState *gic, *intc, *adi, *kpd, *dev, *gpio;
     unsigned ncpu = machine->smp.cpus;
 
     if (machine->ram_size > 1 * GiB) {
@@ -364,6 +369,22 @@ static void j13g_init(MachineState *machine)
         sysbus_connect_irq(sbd, n + 3 * ncpu,
                            qdev_get_gpio_in(cpudev, ARM_CPU_VFIQ));
     }
+
+    /*
+     * 3b. INTC0-3 and the AON mux sit between every SPI and the GIC.  From
+     * here on "gic" means this device: same line numbers, same use.
+     */
+    intc = qdev_new(TYPE_SPRD_INTC);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(intc), &error_fatal);
+    for (int i = 0; i < 4; i++) {
+        sysbus_mmio_map(SYS_BUS_DEVICE(intc), i,
+                        SC8830_INTC0_BASE + i * 0x100000);
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(intc), 4, SC8830_INT_BASE);
+    for (int i = 0; i < SC8830_GIC_NUM_IRQ - 32; i++) {
+        qdev_connect_gpio_out(intc, i, qdev_get_gpio_in(gic, i));
+    }
+    gic = intc;
 
     /*
      * 4. Catch-all for every other peripheral window, so that a driver
@@ -441,13 +462,33 @@ static void j13g_init(MachineState *machine)
     /* 8. Hardware spinlocks, ADI + SC2723S PMIC */
     j13g_sysbus(TYPE_SPRD_HWLOCK, SC8830_HWLOCK0_BASE, gic, -1);
     j13g_sysbus(TYPE_SPRD_HWLOCK, SC8830_HWLOCK1_BASE, gic, -1);
-    dev = j13g_sysbus(TYPE_SPRD_ADI, SC8830_ADI_BASE, gic, SC8830_IRQ_ADI);
-    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, SC8830_ADISLAVE_BASE);
+    adi = j13g_sysbus(TYPE_SPRD_ADI, SC8830_ADI_BASE, gic, SC8830_IRQ_ADI);
+    sysbus_mmio_map(SYS_BUS_DEVICE(adi), 1, SC8830_ADISLAVE_BASE);
 
     /* 8b. GPIO controller, I2C buses and the chips on them */
     gpio = j13g_sysbus(TYPE_SPRD_GPIO, SC8830_GPIO_BASE, gic, SC8830_IRQ_GPIO);
     /* unconnected pins float high; a healthy panel holds its ESD pin low */
     qemu_set_irq(qdev_get_gpio_in(gpio, J13G_GPIO_PANEL_ESD), 0);
+    /* board revision straps: R339 fitted, R333 and R334 fitted: 0b011 = 3 */
+    qemu_set_irq(qdev_get_gpio_in(gpio, J13G_GPIO_HW_REV2), 0);
+    /* microSD socket: the detect switch closes to ground with a card in */
+    if (drive_get(IF_SD, 0, 1)) {
+        qemu_set_irq(qdev_get_gpio_in(gpio, J13G_GPIO_SD_DET), 0);
+    }
+
+    /* keys and the flip-cover sensor, wired per the service schematic */
+    kpd = j13g_sysbus(TYPE_SPRD_KEYPAD, SC8830_KPD_BASE, gic, SC8830_IRQ_KPD);
+    dev = qdev_new(TYPE_J13G_KEYS);
+    qdev_connect_gpio_out(dev, J13G_KEY_VOLUP, qdev_get_gpio_in(kpd, 0));
+    qdev_connect_gpio_out(dev, J13G_KEY_HOME, qdev_get_gpio_in(kpd, 1));
+    qdev_connect_gpio_out(dev, J13G_KEY_POWER,
+                          qdev_get_gpio_in_named(adi, "eic", 2));
+    qdev_connect_gpio_out(dev, J13G_KEY_VOLDOWN,
+                          qdev_get_gpio_in_named(adi, "eic", 10));
+    qdev_connect_gpio_out(dev, J13G_KEY_FLIP,
+                          qdev_get_gpio_in(gpio, J13G_GPIO_FLIP));
+    qdev_realize_and_unref(dev, NULL, &error_fatal);
+
     j13g_i2c(gic, gpio);
 
     /* 8c. Mali-400 MP1 (register level: the driver probes, nothing renders) */
@@ -457,15 +498,21 @@ static void j13g_init(MachineState *machine)
     j13g_sysbus(TYPE_SPRD_CP_SIPC, SC8830_IPI_BASE, gic, SC8830_IRQ_SIPC_CPW);
 
     /* 9. Display */
-    j13g_sysbus(TYPE_SPRD_DISPC, SC8830_LCDC_BASE, gic, SC8830_IRQ_DISPC);
+    dev = qdev_new(TYPE_SPRD_DISPC);
+    qdev_prop_set_uint32(dev, "boot-fb", J13G_BOOT_FB);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SC8830_LCDC_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(gic, SC8830_IRQ_DISPC));
 
     /* 10. Storage: -drive if=sd,index=0 eMMC, index=1 microSD */
     j13g_sdhci(SC8830_EMMC_BASE, gic, SC8830_IRQ_EMMC, 0, TYPE_EMMC);
     j13g_sdhci(SC8830_SDIO0_BASE, gic, SC8830_IRQ_SDIO0, 1, TYPE_SD_CARD);
 
     /* 11. Boot zImage + DTB (+ initrd) */
-    j13g_binfo.loader_start = SC8830_DDR_BASE + J13G_LOADER_OFFSET;
-    j13g_binfo.ram_size = machine->ram_size;
+    j13g_ram_size = machine->ram_size;
+    j13g_binfo.loader_start = SC8830_DDR_BASE;
+    j13g_binfo.ram_size = 2 * J13G_INITRD_OFFSET;
     j13g_binfo.modify_dtb = j13g_modify_dtb;
     j13g_binfo.board_id = -1;           /* device tree only */
     arm_load_kernel(ARM_CPU(first_cpu), machine, &j13g_binfo);

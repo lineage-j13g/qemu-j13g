@@ -22,6 +22,7 @@
 #include "qemu/osdep.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "exec/address-spaces.h"
@@ -63,6 +64,7 @@ struct SprdDispcState {
     uint32_t int_raw;
     uint32_t width, height;
     uint8_t *line;
+    uint32_t boot_fb;           /* picture S-Boot leaves on screen, or 0 */
 };
 
 static void sprd_dispc_update_irq(SprdDispcState *s)
@@ -197,6 +199,20 @@ static void sprd_dispc_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     s->int_raw = 0;
+    if (s->boot_fb) {
+        /*
+         * S-Boot hands over with the panel lit and layer OSD1 scanning a
+         * 32bpp frame.  The frame address is the stock kernel's reserved
+         * framebuffer; the address S-Boot itself uses is still to be read
+         * from a phone.
+         */
+        s->regs[R_CTRL / 4] = 1;
+        s->regs[R_SIZE_XY / 4] = DEFAULT_H << 16 | DEFAULT_W;
+        s->regs[R_OSD_CTRL / 4] = 1 << 15 | 3 << 4 | 1;
+        s->regs[R_OSD_BASE / 4] = s->boot_fb;
+        s->regs[R_OSD_SIZE / 4] = DEFAULT_H << 16 | DEFAULT_W;
+        s->regs[R_OSD_PITCH / 4] = DEFAULT_W;
+    }
     timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + REFRESH_NS);
 }
 
@@ -219,11 +235,17 @@ static void sprd_dispc_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
+static Property sprd_dispc_props[] = {
+    DEFINE_PROP_UINT32("boot-fb", SprdDispcState, boot_fb, 0),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
 static void sprd_dispc_class_init(ObjectClass *oc, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = sprd_dispc_realize;
+    device_class_set_props(dc, sprd_dispc_props);
     device_class_set_legacy_reset(dc, sprd_dispc_reset);
 }
 

@@ -12,8 +12,19 @@
  *
  * The SC2723S itself is a 16-bit register file with a few read-only
  * values: chip ID, an ADC that always completes, and an RTC that follows
- * the host clock.  Its interrupt output (GIC SPI 38) is exposed but never
- * asserted for now.
+ * the host clock.  On top of that it models what a kernel can hang or fail
+ * on:
+ *   - the interrupt block (0x380): masked/raw status and enables, output to
+ *     GIC SPI 38;
+ *   - the debounced EIC (0x100), input lines "eic" 0..15.  A write to TRIG
+ *     arms a channel.  Once the input has matched IEV for the debounce time
+ *     (at least 2 ms) DATA is updated, RIS is latched and the channel stops
+ *     until it is triggered again;
+ *   - ADC channels with the SM-J100H's wiring: 0 BAT_DET, 1 BAT_THM,
+ *     2 THM_XO, 3 AP_THM;
+ *   - the watchdog (0x40), which resets the machine when it expires;
+ *   - power-off: DCDC_ARM and friends cut in LDO_DCDC_PD with the write
+ *     protection key set.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -26,6 +37,7 @@
 #include "qemu/timer.h"
 #include "qom/object.h"
 #include "sysemu/sysemu.h"
+#include "sysemu/runstate.h"
 #include "hw/arm/sc8830.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(SprdAdiState, SPRD_ADI)
@@ -54,8 +66,36 @@ OBJECT_DECLARE_SIMPLE_TYPE(SprdAdiState, SPRD_ADI)
 #define ANA_ADC_DAT     0x34c
 #define ANA_ADC_IRQ_STS 0x358
 #define ANA_ADC_IRQ_RAW 0x35c
-#define ANA_CHIP_ID_LOW 0x8f8
-#define ANA_CHIP_ID_HI  0x8fc
+#define ANA_ADC_CH_CFG  0x304
+#define ANA_WDG_LOAD_L  0x040
+#define ANA_WDG_LOAD_H  0x044
+#define ANA_WDG_CTRL    0x048
+#define ANA_WDG_LOCK    0x060
+#define WDG_KEY         0xe551
+#define WDG_CNT_EN      (1 << 1)
+#define WDG_NEW_VER     (1 << 2)
+#define WDG_RST_EN      (1 << 3)
+#define ANA_EIC_DATA    0x100
+#define ANA_EIC_DMSK    0x104
+#define ANA_EIC_IEV     0x114
+#define ANA_EIC_IE      0x118
+#define ANA_EIC_RIS     0x11c
+#define ANA_EIC_MIS     0x120
+#define ANA_EIC_IC      0x124
+#define ANA_EIC_TRIG    0x128
+#define ANA_EIC_CTRL0   0x140
+#define ANA_EIC_NR      16
+#define ANA_INT_MSK     0x380
+#define ANA_INT_RAW     0x384
+#define ANA_INT_EN      0x388
+#define ANA_INT_SRC_EIC (1 << 5)
+/* ANA_REGS_GLB (0x800), from __regs_ana_sc2723_glb.h */
+#define ANA_LDO_DCDC_PD 0x810
+#define ANA_CHIP_ID_LOW 0x93c
+#define ANA_CHIP_ID_HI  0x940
+#define ANA_WR_PROT     0x950
+#define ANA_WR_PROT_KEY 0x6e7f
+#define ANA_WR_PROT_ST  (1 << 15)
 
 struct SprdAdiState {
     SysBusDevice parent_obj;
@@ -67,7 +107,90 @@ struct SprdAdiState {
     uint32_t rd_addr;
     uint16_t ana[ANA_NREGS];
     int64_t rtc_base;       /* host time (s) when the guest RTC was zero */
+
+    uint16_t eic_in;        /* pin levels */
+    uint16_t eic_armed;     /* triggered, waiting for a match */
+    QEMUTimer *eic_timer[ANA_EIC_NR];
+    struct { struct SprdAdiState *s; int n; } eic_ref[ANA_EIC_NR];
+    QEMUTimer *wdg_timer;
 };
+
+static uint16_t *sprd_ana(SprdAdiState *s, uint32_t off)
+{
+    return &s->ana[off >> 2];
+}
+
+static uint16_t sprd_ana_int_raw(SprdAdiState *s)
+{
+    return (*sprd_ana(s, ANA_EIC_RIS) & *sprd_ana(s, ANA_EIC_IE))
+           ? ANA_INT_SRC_EIC : 0;
+}
+
+static void sprd_ana_update_irq(SprdAdiState *s)
+{
+    qemu_set_irq(s->irq, (sprd_ana_int_raw(s) &
+                          *sprd_ana(s, ANA_INT_EN)) != 0);
+}
+
+/* (re)start or stop channel n's debounce according to its input */
+static void sprd_eic_check(SprdAdiState *s, int n)
+{
+    bool in = s->eic_in & (1u << n);
+    bool iev = *sprd_ana(s, ANA_EIC_IEV) & (1u << n);
+
+    if ((s->eic_armed & (1u << n)) && in == iev) {
+        unsigned ms = *sprd_ana(s, ANA_EIC_CTRL0 + 4 * n) & 0xfff;
+
+        timer_mod(s->eic_timer[n],
+                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + MAX(ms, 2));
+    } else {
+        timer_del(s->eic_timer[n]);
+    }
+}
+
+static void sprd_eic_fire(void *opaque)
+{
+    SprdAdiState *s = *(SprdAdiState **)opaque;
+    int n = container_of(opaque, typeof(s->eic_ref[0]), s)->n;
+    uint16_t bit = 1u << n, *data = sprd_ana(s, ANA_EIC_DATA);
+
+    s->eic_armed &= ~bit;
+    *data = (*data & ~bit) | (s->eic_in & bit);
+    *sprd_ana(s, ANA_EIC_RIS) |= bit;
+    sprd_ana_update_irq(s);
+}
+
+static void sprd_eic_set(void *opaque, int n, int level)
+{
+    SprdAdiState *s = opaque;
+
+    if (level) {
+        s->eic_in |= 1u << n;
+    } else {
+        s->eic_in &= ~(1u << n);
+    }
+    sprd_eic_check(s, n);
+}
+
+static void sprd_wdg_expired(void *opaque)
+{
+    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+}
+
+static void sprd_wdg_update(SprdAdiState *s)
+{
+    uint16_t ctrl = *sprd_ana(s, ANA_WDG_CTRL);
+    uint32_t load = *sprd_ana(s, ANA_WDG_LOAD_H) << 16 |
+                    *sprd_ana(s, ANA_WDG_LOAD_L);
+
+    /* the "new version" bit is needed for the reset output to work */
+    if ((ctrl & WDG_CNT_EN) && (ctrl & WDG_RST_EN) && (ctrl & WDG_NEW_VER)) {
+        timer_mod(s->wdg_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  muldiv64(load, NANOSECONDS_PER_SECOND, 32768));
+    } else {
+        timer_del(s->wdg_timer);
+    }
+}
 
 static uint16_t sprd_ana_read(SprdAdiState *s, uint32_t off)
 {
@@ -78,12 +201,26 @@ static uint16_t sprd_ana_read(SprdAdiState *s, uint32_t off)
     case ANA_CHIP_ID_HI:
         return 0x2723;
     case ANA_CHIP_ID_LOW:
-        return 0xa001;
+        return 0xa000;
     case ANA_ADC_IRQ_RAW:
     case ANA_ADC_IRQ_STS:
         return 1;               /* every conversion completes at once */
     case ANA_ADC_DAT:
-        return 0x0700;          /* mid-scale sample (~3.8 V battery) */
+        switch (s->ana[ANA_ADC_CH_CFG >> 2] & 0x1f) {
+        case 0:  return 0x0180; /* BAT_DET: battery present */
+        case 1:  return 0x0600; /* BAT_THM: about room temperature */
+        case 2:  return 0x0580; /* THM_XO */
+        case 3:  return 0x0610; /* AP_THM */
+        default: return 0x0700; /* mid-scale (~3.8 V on VBATSENSE) */
+        }
+    case ANA_INT_RAW:
+        return sprd_ana_int_raw(s);
+    case ANA_INT_MSK:
+        return sprd_ana_int_raw(s) & s->ana[ANA_INT_EN >> 2];
+    case ANA_EIC_MIS:
+        return s->ana[ANA_EIC_RIS >> 2] & s->ana[ANA_EIC_IE >> 2];
+    case ANA_WR_PROT:
+        return s->ana[off >> 2] == ANA_WR_PROT_KEY ? ANA_WR_PROT_ST : 0;
     case ANA_RTC_SEC: case ANA_RTC_MIN: case ANA_RTC_HOUR: case ANA_RTC_DAY:
         secs = qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND
                - s->rtc_base;
@@ -169,7 +306,49 @@ static void sprd_adi_slave_write(void *opaque, hwaddr off, uint64_t val,
         s->rtc_base = qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND
                       - (val & 0xffff);
     }
+    switch (off) {
+    case ANA_EIC_DATA: case ANA_EIC_RIS: case ANA_EIC_MIS:
+    case ANA_INT_RAW: case ANA_INT_MSK:
+    case ANA_CHIP_ID_LOW: case ANA_CHIP_ID_HI:
+        return;                                     /* read only */
+    case ANA_EIC_IC:
+        s->ana[ANA_EIC_RIS >> 2] &= ~val;
+        sprd_ana_update_irq(s);
+        return;
+    case ANA_EIC_TRIG:
+        s->eic_armed |= val;
+        for (int n = 0; n < ANA_EIC_NR; n++) {
+            if (val & (1u << n)) {
+                sprd_eic_check(s, n);
+            }
+        }
+        return;
+    case ANA_WDG_LOAD_L: case ANA_WDG_LOAD_H: case ANA_WDG_CTRL:
+        if (s->ana[ANA_WDG_LOCK >> 2] != WDG_KEY) {
+            return;                                 /* locked */
+        }
+        s->ana[off >> 2] = val;
+        sprd_wdg_update(s);
+        return;
+    case ANA_LDO_DCDC_PD:
+        if (s->ana[ANA_WR_PROT >> 2] != ANA_WR_PROT_KEY) {
+            return;                                 /* write protected */
+        }
+        s->ana[off >> 2] = val;
+        if ((val & 0x7fff) == 0x7fff) {
+            qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+        }
+        return;
+    }
     s->ana[off >> 2] = val;
+    if (off == ANA_EIC_IEV) {
+        for (int n = 0; n < ANA_EIC_NR; n++) {
+            sprd_eic_check(s, n);
+        }
+    }
+    if (off == ANA_EIC_IE || off == ANA_INT_EN) {
+        sprd_ana_update_irq(s);
+    }
 }
 
 static const MemoryRegionOps sprd_adi_master_ops = {
@@ -194,6 +373,13 @@ static void sprd_adi_reset(DeviceState *dev)
     memset(s->master_regs, 0, sizeof(s->master_regs));
     memset(s->ana, 0, sizeof(s->ana));
     s->rd_addr = 0;
+    s->eic_armed = 0;
+    s->ana[ANA_EIC_DATA >> 2] = s->eic_in;
+    for (int n = 0; n < ANA_EIC_NR; n++) {
+        timer_del(s->eic_timer[n]);
+    }
+    timer_del(s->wdg_timer);
+    qemu_irq_lower(s->irq);
     s->rtc_base = qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND;
 }
 
@@ -208,6 +394,15 @@ static void sprd_adi_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->master);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->slave);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_in_named(DEVICE(obj), sprd_eic_set, "eic", ANA_EIC_NR);
+    s->eic_in = 0xffff & ~(1u << 0);    /* keys released, no charger (EIC 0) */
+    for (int n = 0; n < ANA_EIC_NR; n++) {
+        s->eic_ref[n].s = s;
+        s->eic_ref[n].n = n;
+        s->eic_timer[n] = timer_new_ms(QEMU_CLOCK_VIRTUAL, sprd_eic_fire,
+                                       &s->eic_ref[n]);
+    }
+    s->wdg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sprd_wdg_expired, s);
 }
 
 static void sprd_adi_class_init(ObjectClass *oc, void *data)
