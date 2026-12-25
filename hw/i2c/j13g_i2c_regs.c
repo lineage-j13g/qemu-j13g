@@ -36,9 +36,10 @@ struct J13gI2cRegsState {
     bool have_ptr;          /* first byte of this write selected ptr */
     bool word;
     char *init;
+    uint8_t int_reg;            /* reading it clears the interrupt */
     uint8_t off_reg, off_mask;  /* bits that read 0 while "off" is high */
     bool off;
-    qemu_irq irq;               /* low after a poke, until register 0 is read */
+    qemu_irq irq;               /* low after a poke, until int_reg is read */
 };
 
 static unsigned j13g_i2c_regs_span(J13gI2cRegsState *s)
@@ -75,7 +76,7 @@ static uint8_t j13g_i2c_regs_recv(I2CSlave *i2c)
     J13gI2cRegsState *s = J13G_I2C_REGS(i2c);
     uint8_t v = s->regs[s->ptr];
 
-    if (s->ptr == 0) {
+    if (s->ptr == s->int_reg) {
         qemu_irq_raise(s->irq);
     }
     if (s->off && s->ptr == s->off_reg) {
@@ -164,6 +165,7 @@ static void j13g_i2c_regs_init(Object *obj)
 static Property j13g_i2c_regs_props[] = {
     DEFINE_PROP_BOOL("word", J13gI2cRegsState, word, false),
     DEFINE_PROP_STRING("init", J13gI2cRegsState, init),
+    DEFINE_PROP_UINT8("int-reg", J13gI2cRegsState, int_reg, 0),
     DEFINE_PROP_UINT8("off-reg", J13gI2cRegsState, off_reg, 0),
     DEFINE_PROP_UINT8("off-mask", J13gI2cRegsState, off_mask, 0),
     DEFINE_PROP_END_OF_LIST(),

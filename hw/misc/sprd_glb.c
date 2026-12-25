@@ -76,8 +76,11 @@ static const SprdRegQuirk sprd_reg_quirks[] = {
     { "usb",    0x0040, 0, 0x4f54293a },
     { "usb",    0x0010, 0x80000000, 0, 0x000007f3 },
     { "usb",    0x0044, 0, 0x00000000 },
-    { "usb",    0x0048, 0, 0x228ddd50 },
-    { "usb",    0x004c, 0, 0x0f0f1440 },
+    { "usb",    0x0048, 0, 0x228dfd50 },
+    { "usb",    0x004c, 0, 0x0e0e04e8 },     /* read on a phone */
+    { "usb",    0x005c, 0, 0x0e300e0e },     /* read on a phone */
+    /* CPU temperature: 37 C, as a phone showed */
+    { "thm",    0x0060, 0, 819 },
     { "usb",    0x0050, 0, 0xdbf08030 },
     /*
      * FIFO size registers reset to the core's configured maximum depths,

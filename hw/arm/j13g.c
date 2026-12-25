@@ -243,6 +243,7 @@ static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
 
 /* GPIO lines the j13g DTS wires to I2C chips (gpio@f5220000 = d-gpio) */
 #define J13G_GPIO_TSP_INT       82      /* bt432_ts "gpios" */
+#define J13G_GPIO_MUIC_INT      149
 #define J13G_GPIO_MUIC_SDA      150     /* i2c_gpio@2 */
 #define J13G_GPIO_MUIC_SCL      151
 #define J13G_GPIO_CHG_INT       153     /* SM5701 nINT */
@@ -260,6 +261,9 @@ static I2CSlave *j13g_i2c_regs(I2CBus *bus, uint8_t addr, const char *init,
     if (init) {
         qdev_prop_set_string(dev, "init", init);
     }
+    if (addr == 0x14) {
+        qdev_prop_set_uint8(dev, "int-reg", 0x03);      /* INT_FLAG1 */
+    }
     if (addr == 0x49) {
         qdev_prop_set_uint8(dev, "off-reg", 0x07);      /* STATUS2 */
         qdev_prop_set_uint8(dev, "off-mask", 0x08);     /* CHGON */
@@ -270,6 +274,12 @@ static I2CSlave *j13g_i2c_regs(I2CBus *bus, uint8_t addr, const char *init,
     return I2C_SLAVE(dev);
 }
 
+/* a fixed name, so that tests can change registers with qom-set */
+static void j13g_link(const char *name, void *obj)
+{
+    object_property_add_const_link(qdev_get_machine(), name, OBJECT(obj));
+}
+
 /*
  * I2C buses and the chips on them, per sprd-scx35_j13g_rev02.dts.
  * i2c0 holds only the camera sensor, which is probed when the camera
@@ -278,7 +288,7 @@ static I2CSlave *j13g_i2c_regs(I2CBus *bus, uint8_t addr, const char *init,
 static void j13g_i2c(DeviceState *gic, DeviceState *gpio, DeviceState *adi)
 {
     I2CBus *bus[4];
-    DeviceState *dev, *chg;
+    DeviceState *dev, *chg, *muic;
 
     for (int i = 0; i < 4; i++) {
         dev = j13g_sysbus(TYPE_SPRD_I2C, SC8830_I2C0_BASE + i * 0x100000,
@@ -296,8 +306,9 @@ static void j13g_i2c(DeviceState *gic, DeviceState *gpio, DeviceState *adi)
      * resting flat (+1 g on Z at +/-2 g full scale, 0x4000).
      * CM36672P proximity @0x60: SMBus word registers, nothing near.
      */
-    j13g_i2c_regs(bus[2], 0x1d, "0f=41,23=04,27=0f,2d=40", false);
-    j13g_i2c_regs(bus[2], 0x60, NULL, true);
+    j13g_link("accel", j13g_i2c_regs(bus[2], 0x1d, "0f=41,23=04,27=0f,2d=40",
+                                     false));
+    j13g_link("prox", j13g_i2c_regs(bus[2], 0x60, NULL, true));
 
     /*
      * i2c3: SM5701 charger/flash MFD @0x49, with the registers a phone had
@@ -308,7 +319,7 @@ static void j13g_i2c(DeviceState *gic, DeviceState *gpio, DeviceState *adi)
                  "03=63,04=fc,05=ff,06=24,07=08,08=00,09=e4,0a=51,0b=00,"
                  "0c=23,0d=13,0e=0f,0f=1f,10=94,11=15,12=09,13=08,14=05,"
                  "15=08", false));
-    object_property_add_const_link(qdev_get_machine(), "charger", OBJECT(chg));
+    j13g_link("charger", chg);
     dev = qdev_new(TYPE_SPLIT_IRQ);
     qdev_prop_set_uint32(dev, "num-lines", 2);
     qdev_realize_and_unref(dev, NULL, &error_fatal);
@@ -320,8 +331,8 @@ static void j13g_i2c(DeviceState *gic, DeviceState *gpio, DeviceState *adi)
 
     /*
      * SM5504 MUIC @0x14 on the bit-banged i2c_gpio@2 (SDA GPIO 150, SCL
-     * 151): chip ID 0x01, INT_FLAG2 bit 1 (VBUS gone), ADC 0x1f (open):
-     * no cable attached.
+     * 151), interrupt on 149: chip ID 0x01, ADC 0x1f (open), device type 1
+     * 0x04: a computer, to match the charger.
      */
     dev = qdev_new(TYPE_GPIO_I2C);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -330,8 +341,11 @@ static void j13g_i2c(DeviceState *gic, DeviceState *gpio, DeviceState *adi)
     qdev_connect_gpio_out(gpio, J13G_GPIO_MUIC_SCL,
                           qdev_get_gpio_in(dev, BITBANG_I2C_SCL));
     qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(gpio, J13G_GPIO_MUIC_SDA));
-    j13g_i2c_regs(I2C_BUS(qdev_get_child_bus(dev, "i2c")), 0x14,
-                  "01=01,04=02,07=1f", false);
+    muic = DEVICE(j13g_i2c_regs(I2C_BUS(qdev_get_child_bus(dev, "i2c")), 0x14,
+                                "01=01,07=1f,0a=04", false));
+    qdev_connect_gpio_out_named(muic, "int", 0,
+                                qdev_get_gpio_in(gpio, J13G_GPIO_MUIC_INT));
+    j13g_link("muic", muic);
 }
 
 static void j13g_init(MachineState *machine)
