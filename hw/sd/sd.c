@@ -1109,6 +1109,17 @@ static void sd_erase(SDState *sd)
     sd->erase_end = INVALID_ADDRESS;
     sd->csd[14] |= 0x40;
 
+    if (sd_is_emmc(sd) && !sdsc) {
+        /* EXT_CSD ERASED_MEM_CONT is 0: erased memory reads as zeroes */
+        if (!sd->blk ||
+            blk_pwrite_zeroes(sd->blk, erase_start + sd_bootpart_offset(sd),
+                              erase_end - erase_start + erase_len,
+                              BDRV_REQ_MAY_UNMAP) < 0) {
+            fprintf(stderr, "sd_erase: write error on host side\n");
+        }
+        return;
+    }
+
     memset(sd->data, 0xff, erase_len);
     for (erase_addr = erase_start; erase_addr <= erase_end;
          erase_addr += erase_len) {

@@ -199,6 +199,7 @@ static void sprd_dispc_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     s->int_raw = 0;
+    qemu_set_irq(s->irq, 0);
     if (s->boot_fb) {
         /*
          * S-Boot hands over with the panel lit and layer OSD1 scanning a

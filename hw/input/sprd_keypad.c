@@ -131,6 +131,7 @@ static void sprd_keypad_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->slot, 0, sizeof(s->slot));
     s->raw = 0;
+    qemu_set_irq(s->irq, 0);
 }
 
 static void sprd_keypad_init(Object *obj)

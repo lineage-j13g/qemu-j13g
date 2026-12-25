@@ -168,6 +168,7 @@ static void sprd_i2c_reset(DeviceState *dev)
     s->active = false;
     s->ctl = s->cmd = 0;
     s->clkd0 = s->clkd1 = s->rst = s->cmd_buf = s->cmdbuf_ctl = 0;
+    qemu_set_irq(s->irq, 0);
 }
 
 static void sprd_i2c_init(Object *obj)

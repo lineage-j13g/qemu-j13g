@@ -194,6 +194,7 @@ static void sprd_gpio_reset(DeviceState *dev)
         s->g[i].level = sprd_gpio_level(&s->g[i]);
         s->g[i].drive = sprd_gpio_drive(&s->g[i]);
     }
+    sprd_gpio_update_irq(s);
 }
 
 static void sprd_gpio_init(Object *obj)

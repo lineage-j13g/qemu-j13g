@@ -186,6 +186,7 @@ static void sprd_uart_reset(DeviceState *dev)
     s->ien = 0;
     memset(s->ctl, 0, sizeof(s->ctl));
     memset(s->clkd, 0, sizeof(s->clkd));
+    qemu_set_irq(s->irq, 0);
 }
 
 static void sprd_uart_realize(DeviceState *dev, Error **errp)

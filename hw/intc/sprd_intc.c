@@ -190,6 +190,9 @@ static void sprd_intc_reset(DeviceState *dev)
 
     memset(s->en, 0, sizeof(s->en));
     memset(s->fiq_en, 0, sizeof(s->fiq_en));
+    for (int i = 0; i < NUM_SPI; i++) {
+        qemu_set_irq(s->out[i], 0);
+    }
 }
 
 static void sprd_intc_init(Object *obj)
