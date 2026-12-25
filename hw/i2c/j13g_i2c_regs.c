@@ -140,12 +140,25 @@ static void j13g_i2c_regs_poke(Object *obj, Visitor *v, const char *name,
     }
 }
 
+/* "poke-quiet": the same without an interrupt */
+static void j13g_i2c_regs_poke_quiet(Object *obj, Visitor *v, const char *name,
+                                     void *opaque, Error **errp)
+{
+    uint16_t val;
+
+    if (visit_type_uint16(v, name, &val, errp)) {
+        J13G_I2C_REGS(obj)->regs[val >> 8] = val;
+    }
+}
+
 static void j13g_i2c_regs_init(Object *obj)
 {
     qdev_init_gpio_in_named(DEVICE(obj), j13g_i2c_regs_off, "off", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &J13G_I2C_REGS(obj)->irq, "int", 1);
     object_property_add(obj, "poke", "uint16", NULL, j13g_i2c_regs_poke,
                         NULL, NULL);
+    object_property_add(obj, "poke-quiet", "uint16", NULL,
+                        j13g_i2c_regs_poke_quiet, NULL, NULL);
 }
 
 static Property j13g_i2c_regs_props[] = {
