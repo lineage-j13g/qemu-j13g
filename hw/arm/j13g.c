@@ -231,6 +231,12 @@ static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(gic, irq));
 
+    if (unit < 0) {                     /* the Wi-Fi chip */
+        qdev_realize_and_unref(qdev_new("sdio-bcm43430"),
+                               qdev_get_child_bus(dev, "sd-bus"),
+                               &error_fatal);
+        return;
+    }
     di = drive_get(IF_SD, 0, unit);
     if (di) {
         DeviceState *card = qdev_new(card_type);
@@ -536,6 +542,9 @@ static void j13g_init(MachineState *machine)
     j13g_link("gpu", j13g_sysbus(TYPE_MALI400, SC8830_MALI_BASE, gic,
                                  SC8830_IRQ_GPU));
 
+    j13g_link("vsp", j13g_sysbus(TYPE_SPRD_VSP, SC8830_VSP_BASE, gic,
+                                 SC8830_IRQ_VSP));
+
     /* 8d. The modem: a silent CP answering SIPC through the IPI doorbell */
     j13g_sysbus(TYPE_SPRD_CP_SIPC, SC8830_IPI_BASE, gic, SC8830_IRQ_SIPC_CPW);
 
@@ -550,6 +559,7 @@ static void j13g_init(MachineState *machine)
     /* 10. Storage: -drive if=sd,index=0 eMMC, index=1 microSD */
     j13g_sdhci(SC8830_EMMC_BASE, gic, SC8830_IRQ_EMMC, 0, TYPE_EMMC);
     j13g_sdhci(SC8830_SDIO0_BASE, gic, SC8830_IRQ_SDIO0, 1, TYPE_SD_CARD);
+    j13g_sdhci(SC8830_SDIO1_BASE, gic, SC8830_IRQ_SDIO1, -1, NULL);
 
     /* 11. Boot zImage + DTB (+ initrd) */
     j13g_ram_size = machine->ram_size;

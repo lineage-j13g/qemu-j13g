@@ -205,6 +205,11 @@ static void sprd_uart_init(Object *obj)
                           TYPE_SPRD_UART, 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    /* for a test that plays the other end of the line */
+    object_property_add_uint32_ptr(obj, "divisor", &s->clkd[0],
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "ctl1", &s->ctl[1],
+                                   OBJ_PROP_FLAG_READ);
 }
 
 static const VMStateDescription vmstate_sprd_uart = {

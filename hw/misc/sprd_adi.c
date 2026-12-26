@@ -64,6 +64,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(SprdAdiState, SPRD_ADI)
 #define ANA_RTC_MIN     0x084
 #define ANA_RTC_HOUR    0x088
 #define ANA_RTC_DAY     0x08c
+#define ANA_RTC_UPD     0x090   /* SEC, MIN, HOUR, DAY */
+#define ANA_RTC_ALM     0x0a0
+#define ANA_RTC_INT_EN  0x0b0
+#define ANA_RTC_INT_RAW 0x0b4
+#define ANA_RTC_INT_CLR 0x0b8
+#define ANA_RTC_INT_MSK 0x0bc
+#define ANA_RTC_ALM_VAL 0x0c0
+#define ANA_RTC_SPG_UPD 0x0d4
+#define RTC_INT_ALARM   (1 << 4)
 #define ANA_ADC_DAT     0x34c
 #define ANA_ADC_IRQ_STS 0x358
 #define ANA_ADC_IRQ_RAW 0x35c
@@ -90,6 +99,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SprdAdiState, SPRD_ADI)
 #define ANA_INT_RAW     0x384
 #define ANA_INT_EN      0x388
 #define ANA_INT_SRC_EIC (1 << 5)
+#define ANA_INT_SRC_RTC (1 << 2)
 /* ANA_REGS_GLB (0x800), from __regs_ana_sc2723_glb.h */
 #define ANA_LDO_DCDC_PD 0x810
 #define ANA_DCDC_ARM_VOL 0xa04
@@ -115,6 +125,7 @@ struct SprdAdiState {
     QEMUTimer *eic_timer[ANA_EIC_NR];
     struct { struct SprdAdiState *s; int n; } eic_ref[ANA_EIC_NR];
     QEMUTimer *wdg_timer;
+    QEMUTimer *rtc_timer;   /* looks at the alarm every second */
 
     /* battery; tests change these with qom-set */
     uint16_t adc_thm;       /* thermistor reading, ADC channel 1 */
@@ -199,8 +210,10 @@ static uint16_t *sprd_ana(SprdAdiState *s, uint32_t off)
 
 static uint16_t sprd_ana_int_raw(SprdAdiState *s)
 {
-    return (*sprd_ana(s, ANA_EIC_RIS) & *sprd_ana(s, ANA_EIC_IE))
-           ? ANA_INT_SRC_EIC : 0;
+    return ((*sprd_ana(s, ANA_EIC_RIS) & *sprd_ana(s, ANA_EIC_IE))
+            ? ANA_INT_SRC_EIC : 0) |
+           ((*sprd_ana(s, ANA_RTC_INT_RAW) & *sprd_ana(s, ANA_RTC_INT_EN))
+            ? ANA_INT_SRC_RTC : 0);
 }
 
 static void sprd_ana_update_irq(SprdAdiState *s)
@@ -247,6 +260,26 @@ static void sprd_eic_set(void *opaque, int n, int level)
         s->eic_in &= ~(1u << n);
     }
     sprd_eic_check(s, n);
+}
+
+static int64_t sprd_rtc_now(SprdAdiState *s)
+{
+    return qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND - s->rtc_base;
+}
+
+static void sprd_rtc_tick(void *opaque)
+{
+    SprdAdiState *s = opaque;
+    int64_t now = sprd_rtc_now(s);
+
+    if (now % 60 == s->ana[ANA_RTC_ALM >> 2] &&
+        (now / 60) % 60 == s->ana[(ANA_RTC_ALM + 4) >> 2] &&
+        (now / 3600) % 24 == s->ana[(ANA_RTC_ALM + 8) >> 2] &&
+        now / 86400 == s->ana[(ANA_RTC_ALM + 12) >> 2]) {
+        *sprd_ana(s, ANA_RTC_INT_RAW) |= RTC_INT_ALARM;
+        sprd_ana_update_irq(s);
+    }
+    timer_mod(s->rtc_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 500);
 }
 
 static void sprd_wdg_expired(void *opaque)
@@ -313,6 +346,8 @@ static uint16_t sprd_ana_read(SprdAdiState *s, uint32_t off)
         return sprd_ana_int_raw(s) & s->ana[ANA_INT_EN >> 2];
     case ANA_EIC_MIS:
         return s->ana[ANA_EIC_RIS >> 2] & s->ana[ANA_EIC_IE >> 2];
+    case ANA_RTC_INT_MSK:
+        return s->ana[ANA_RTC_INT_RAW >> 2] & s->ana[ANA_RTC_INT_EN >> 2];
     case ANA_WR_PROT:
         return s->ana[off >> 2] == ANA_WR_PROT_KEY ? ANA_WR_PROT_ST : 0;
     case ANA_RTC_SEC: case ANA_RTC_MIN: case ANA_RTC_HOUR: case ANA_RTC_DAY:
@@ -395,12 +430,34 @@ static void sprd_adi_slave_write(void *opaque, hwaddr off, uint64_t val,
     }
 
     off &= 0xffc;
-    if (off == ANA_RTC_SEC) {
-        /* the RTC driver programs the counter; rebase our host clock */
-        s->rtc_base = qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND
-                      - (val & 0xffff);
-    }
     switch (off) {
+    case ANA_RTC_UPD: case ANA_RTC_UPD + 4:
+    case ANA_RTC_UPD + 8: case ANA_RTC_UPD + 12: {
+        /* the RTC driver programs the counter; rebase our host clock */
+        static const int unit[] = { 1, 60, 3600, 86400 };
+        int n = (off - ANA_RTC_UPD) / 4;
+
+        s->rtc_base += ((int64_t)sprd_ana_read(s, ANA_RTC_SEC + 4 * n) -
+                        (int64_t)(val & 0xffff)) * unit[n];
+        *sprd_ana(s, ANA_RTC_INT_RAW) |= 1 << (8 + n);
+        return;
+    }
+    case ANA_RTC_ALM: case ANA_RTC_ALM + 4:
+    case ANA_RTC_ALM + 8: case ANA_RTC_ALM + 12:
+        s->ana[off >> 2] = val;
+        s->ana[(off - ANA_RTC_ALM + ANA_RTC_ALM_VAL) >> 2] = val;
+        *sprd_ana(s, ANA_RTC_INT_RAW) |= 1 << (12 + (off - ANA_RTC_ALM) / 4);
+        return;
+    case ANA_RTC_SPG_UPD:
+        s->ana[0x0d0 >> 2] = val;
+        *sprd_ana(s, ANA_RTC_INT_RAW) |= 1 << 7;
+        return;
+    case ANA_RTC_INT_CLR:
+        *sprd_ana(s, ANA_RTC_INT_RAW) &= ~val;
+        sprd_ana_update_irq(s);
+        return;
+    case ANA_RTC_INT_RAW: case ANA_RTC_INT_MSK:
+        return;
     case ANA_EIC_DATA: case ANA_EIC_RIS: case ANA_EIC_MIS:
     case ANA_INT_RAW: case ANA_INT_MSK:
     case ANA_CHIP_ID_LOW: case ANA_CHIP_ID_HI:
@@ -458,7 +515,7 @@ static void sprd_adi_slave_write(void *opaque, hwaddr off, uint64_t val,
             sprd_eic_check(s, n);
         }
     }
-    if (off == ANA_EIC_IE || off == ANA_INT_EN) {
+    if (off == ANA_EIC_IE || off == ANA_INT_EN || off == ANA_RTC_INT_EN) {
         sprd_ana_update_irq(s);
     }
 }
@@ -493,6 +550,7 @@ static void sprd_adi_reset(DeviceState *dev)
         timer_del(s->eic_timer[n]);
     }
     timer_del(s->wdg_timer);
+    timer_mod(s->rtc_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 500);
     qemu_irq_lower(s->irq);
     s->rtc_base = qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND;
 }
@@ -541,6 +599,7 @@ static void sprd_adi_init(Object *obj)
         s->eic_timer[n] = timer_new_ms(QEMU_CLOCK_VIRTUAL, sprd_eic_fire,
                                        &s->eic_ref[n]);
     }
+    s->rtc_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, sprd_rtc_tick, s);
     s->wdg_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sprd_wdg_expired, s);
 }
 

@@ -74,6 +74,7 @@
 #define SC8830_MALI_BASE        0x60000000
 #define SC8830_GPUAPB_BASE      0x60100000
 #define SC8830_DCAM_BASE        0x60800000
+#define SC8830_VSP_BASE         0x60900000
 #define SC8830_MMAHB_BASE       0x60d00000
 #define SC8830_MMCKG_BASE       0x60e00000
 
@@ -107,6 +108,7 @@
 #define SC8830_IRQ_USB          55
 #define SC8830_IRQ_SDIO0        57
 #define SC8830_IRQ_SDIO1        58
+#define SC8830_IRQ_VSP          43
 #define SC8830_IRQ_EMMC         60
 #define SC8830_IRQ_APTMR1       118  /* broadcast timer  (APTIMER0 t1) */
 #define SC8830_IRQ_APTMR2       119  /* APTIMER1 t0 */
@@ -133,6 +135,7 @@ bool sprd_gpu_powered(void);
 #define TYPE_SPRD_I2C       "sprd-i2c"
 #define TYPE_J13G_I2C_REGS  "j13g-i2c-regs"
 #define TYPE_ZINITIX_BT432  "zinitix-bt432"
+#define TYPE_SPRD_VSP           "sprd-vsp"
 #define TYPE_MALI400        "mali400-mp1"
 #define TYPE_SPRD_CP_SIPC   "sprd-cp-sipc"
 #define TYPE_SPRD_INTC      "sprd-intc"
