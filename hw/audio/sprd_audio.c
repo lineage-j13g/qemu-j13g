@@ -45,6 +45,8 @@ struct SprdAudioState {
     uint64_t played, heard, captured, blocks;
     uint32_t errors, phase;
     int peak;
+    int16_t air[FRAMES];        /* what the speaker does to the microphone */
+    int64_t t_air;
     char missing[160];
 };
 
@@ -234,9 +236,12 @@ static void pair(SprdAudioState *s, int dir)
 
     if (dir) {
         bool on = hears(s);
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
         for (int i = 0; i < FRAMES; i++) {
-            b[0][i] = b[1][i] = on ? 8000 * sin(s->phase * M_PI / 25) : 0;
+            b[0][i] = b[1][i] = !on ? 0 :
+                now - s->t_air < 20 * SCALE_MS ? s->air[i] / 2 :
+                8000 * sin(s->phase * M_PI / 25);
             s->phase = (s->phase + 1) % 50;
         }
     }
@@ -264,6 +269,10 @@ static void pair(SprdAudioState *s, int dir)
         s->played += FRAMES;
         if (v) {
             s->heard += FRAMES;
+            if (v & 1) {
+                memcpy(s->air, b[0], sizeof(s->air));
+                s->t_air = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            }
         }
         for (int i = 0; i < FRAMES; i++) {
             int16_t f[2] = { v ? b[0][i] : 0, v ? b[1][i] : 0 };

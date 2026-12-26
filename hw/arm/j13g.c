@@ -142,7 +142,8 @@ static void j13g_ds_poll(void *opaque)
     CPUState *cs;
 
     if (j13g_cluster_off) {
-        if (sprd_intc_pending(j13g_intc)) {
+        /* to test what happens when a phone does not wake up */
+        if (sprd_intc_pending(j13g_intc) && !getenv("J13G_NO_WAKE")) {
             j13g_cluster_off = false;
             sprd_intc_resync(j13g_intc);
             arm_set_cpu_on(J13G_MPIDR(0), 0, 0, 1, false);
