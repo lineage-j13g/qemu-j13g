@@ -131,6 +131,8 @@ bool sprd_gpu_powered(void);
 #define TYPE_SPRD_HWLOCK    "sprd-hwspinlock"
 #define TYPE_SPRD_ADI       "sprd-adi"
 #define TYPE_SPRD_DISPC     "sprd-dispc"
+#define TYPE_SPRD_DSI       "sprd-dsi"
+bool sprd_dsi_lit(void *dsi);
 #define TYPE_SPRD_GPIO      "sprd-gpio"
 #define TYPE_SPRD_I2C       "sprd-i2c"
 #define TYPE_J13G_I2C_REGS  "j13g-i2c-regs"

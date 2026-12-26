@@ -51,6 +51,7 @@ struct SprdGpioState {
     qemu_irq irq;
     qemu_irq out[SPRD_GPIO_PINS];
     SprdGpioGroup g[SPRD_GPIO_GROUPS];
+    uint32_t boot_high;         /* output pin left high at reset */
 };
 
 /* what the SoC drives: DATA on outputs, released (high) on inputs */
@@ -191,6 +192,10 @@ static void sprd_gpio_reset(DeviceState *dev)
 
         memset(&s->g[i], 0, sizeof(s->g[i]));
         s->g[i].ext = ext;
+        if (s->boot_high / 16 == i) {   /* the boot loader drives it high */
+            s->g[i].data = s->g[i].dir = s->g[i].dmsk =
+                1u << (s->boot_high % 16);
+        }
         s->g[i].level = sprd_gpio_level(&s->g[i]);
         s->g[i].drive = sprd_gpio_drive(&s->g[i]);
     }
@@ -245,12 +250,18 @@ static const VMStateDescription vmstate_sprd_gpio = {
     }
 };
 
+static Property sprd_gpio_props[] = {
+    DEFINE_PROP_UINT32("boot-high", SprdGpioState, boot_high, UINT32_MAX),
+    DEFINE_PROP_END_OF_LIST(),
+};
+
 static void sprd_gpio_class_init(ObjectClass *klass, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, sprd_gpio_reset);
     dc->vmsd = &vmstate_sprd_gpio;
+    device_class_set_props(dc, sprd_gpio_props);
     dc->desc = "Spreadtrum SC8830 GPIO controller";
 }
 

@@ -29,12 +29,14 @@
 #include "sysemu/dma.h"
 #include "qemu/timer.h"
 #include "qemu/module.h"
+#include "qemu/error-report.h"
 #include "qom/object.h"
 #include "hw/arm/sc8830.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(SprdDispcState, SPRD_DISPC)
 
 #define R_CTRL          0x00
+#define   CTRL_RUN      (1 << 4)
 #define R_SIZE_XY       0x04
 #define R_OSD_CTRL      0x40
 #define R_OSD_BASE      0x44
@@ -64,6 +66,8 @@ struct SprdDispcState {
     uint32_t int_raw;
     uint32_t width, height;
     uint8_t *line;
+    DeviceState *dsi;
+    bool lit;
     uint32_t boot_fb;           /* picture S-Boot leaves on screen, or 0 */
 };
 
@@ -76,6 +80,8 @@ static void sprd_dispc_vsync(void *opaque)
 {
     SprdDispcState *s = opaque;
 
+    s->lit = !s->dsi || (sprd_dsi_lit(s->dsi) &&
+                         (s->regs[R_CTRL / 4] & CTRL_RUN));
     s->int_raw |= INT_DONE | INT_UPDATE_DONE | INT_DPI_VSYNC;
     sprd_dispc_update_irq(s);
     timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + REFRESH_NS);
@@ -107,6 +113,12 @@ static void sprd_dispc_gfx_update(void *opaque)
         s->line = g_malloc(w * 4);
     }
     surf = qemu_console_surface(s->con);
+    if (!s->lit) {              /* panel dark */
+        memset(surface_data(surf), 0,
+               surface_stride(surf) * surface_height(surf));
+        dpy_gfx_update_full(s->con);
+        return;
+    }
     if (!base || !(osd & 1) || surface_bits_per_pixel(surf) != 32) {
         return;
     }
@@ -159,10 +171,24 @@ static const GraphicHwOps sprd_dispc_gfx_ops = {
     .gfx_update = sprd_dispc_gfx_update,
 };
 
+/* on the chip, an access without the AHB clock stops the bus */
+static bool dispc_clocked(hwaddr off)
+{
+    uint32_t v = 0;
+
+    cpu_physical_memory_read(0x20d00000, &v, 4);
+    if (!(le32_to_cpu(v) & 2)) {
+        error_report("dispc: register %#x used without clock", (int)off);
+        return false;
+    }
+    return true;
+}
+
 static uint64_t sprd_dispc_read(void *opaque, hwaddr off, unsigned size)
 {
     SprdDispcState *s = opaque;
 
+    dispc_clocked(off);
     switch (off) {
     case R_INT_RAW:
         return s->int_raw;
@@ -178,6 +204,9 @@ static void sprd_dispc_write(void *opaque, hwaddr off, uint64_t val,
 {
     SprdDispcState *s = opaque;
 
+    if (!dispc_clocked(off)) {
+        return;
+    }
     if (off == R_INT_CLR) {
         s->int_raw &= ~val;
     } else if (off < sizeof(s->regs)) {
@@ -206,7 +235,7 @@ static void sprd_dispc_reset(DeviceState *dev)
          * 16bpp RGB565 frame (seen on a phone: 32bpp data came out doubled
          * and in false colours), at the address it passes as lcd_base.
          */
-        s->regs[R_CTRL / 4] = 1;
+        s->regs[R_CTRL / 4] = 0xd1;      /* read on a phone */
         s->regs[R_SIZE_XY / 4] = DEFAULT_H << 16 | DEFAULT_W;
         s->regs[R_OSD_CTRL / 4] = 2 << 8 | 5 << 4 | 1 << 2 | 1;
         s->regs[R_OSD_BASE / 4] = s->boot_fb;
@@ -237,6 +266,7 @@ static void sprd_dispc_init(Object *obj)
 
 static Property sprd_dispc_props[] = {
     DEFINE_PROP_UINT32("boot-fb", SprdDispcState, boot_fb, 0),
+    DEFINE_PROP_LINK("dsi", SprdDispcState, dsi, TYPE_DEVICE, DeviceState *),
     DEFINE_PROP_END_OF_LIST(),
 };
 

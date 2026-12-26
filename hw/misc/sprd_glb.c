@@ -67,15 +67,10 @@ static const SprdRegQuirk sprd_reg_quirks[] = {
     { "pmu",    0x0094, 0, 0x00000001 },
     /* memory controller: automatic power-down */
     { "ddrc",   0x0030, 0, 0x00000002 },
-    /*
-     * DSI host (Synopsys DWC MIPI-DSI 1.21a, sprdfb/dsi_1_21a): VERSION @0x00
-     * must match on every re-init (TWRP blanks/unblanks the panel);
-     * PHY_STATUS @0xb0 -> PLL locked + all lanes in stop state;
-     * CMD_PKT_STATUS @0x74 -> command/payload FIFOs empty, not busy.
-     */
-    { "dsi",    0x0000, 0, 0x3132312a },     /* VERSION: "121*" = 1.21a */
-    { "dsi",    0x00b0, 0x1fff, 0 },
-    { "dsi",    0x0074, 0x0015, 0 },
+    /* the display is running: DSI, DISPC0 and the PHY clocks */
+    { "ahb",    0x0000, 0, 0x0000211b },     /* read on a phone */
+    { "ahb",    0x3008, 0, 0x00000003 },
+    { "aonapb", 0x0004, 0, 0x00000800 },     /* DISP_EMC */
     /*
      * Synopsys DWC OTG core (drivers/usb/gadget/dwc_otg):
      * GSNPSID @0x40 = "OT" 2.93a; GRSTCTL @0x10: bit31 AHB idle, soft

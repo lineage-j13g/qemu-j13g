@@ -65,7 +65,6 @@ static const J13gRegBlock j13g_reg_blocks[] = {
     { "usb",     SC8830_USB_BASE,     0x40000 },
     { "gsp",     SC8830_GSP_BASE,     0x1000 },
     { "ahb",     SC8830_AHB_BASE,     0x10000 },
-    { "dsi",     SC8830_DSI_BASE,     0x1000 },
     { "gspmmu",  SC8830_GSPMMU_BASE,  0x10000 },
     { "ddrc",    0x30000000,          0x1000 },
     { "pub",     SC8830_PUB_BASE,     0x10000 },
@@ -255,6 +254,7 @@ static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
 #define J13G_GPIO_MUIC_SDA      150     /* i2c_gpio@2 */
 #define J13G_GPIO_MUIC_SCL      151
 #define J13G_GPIO_CHG_INT       153     /* SM5701 nINT */
+#define J13G_GPIO_LCD_RST       103
 #define J13G_GPIO_CHG_STOP      215     /* SM5701 nCHGEN */
 #define J13G_GPIO_SD_DET        71      /* T_FLASH_DET */
 #define J13G_GPIO_HW_REV2       166     /* HW_REV1 is 169, HW_REV0 170 */
@@ -361,7 +361,7 @@ static void j13g_init(MachineState *machine)
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *iram0 = g_new(MemoryRegion, 1);
     MemoryRegion *iram1 = g_new(MemoryRegion, 1);
-    DeviceState *gic, *intc, *adi, *kpd, *dev, *gpio;
+    DeviceState *dsi, *gic, *intc, *adi, *kpd, *dev, *gpio;
     unsigned ncpu = machine->smp.cpus;
 
     if (machine->ram_size > 1 * GiB) {
@@ -514,7 +514,12 @@ static void j13g_init(MachineState *machine)
     sysbus_mmio_map(SYS_BUS_DEVICE(adi), 1, SC8830_ADISLAVE_BASE);
 
     /* 8b. GPIO controller, I2C buses and the chips on them */
-    gpio = j13g_sysbus(TYPE_SPRD_GPIO, SC8830_GPIO_BASE, gic, SC8830_IRQ_GPIO);
+    gpio = qdev_new(TYPE_SPRD_GPIO);
+    qdev_prop_set_uint32(gpio, "boot-high", J13G_GPIO_LCD_RST);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, SC8830_GPIO_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0,
+                       qdev_get_gpio_in(gic, SC8830_IRQ_GPIO));
     /* unconnected pins float high; a healthy panel holds its ESD pin low */
     qemu_set_irq(qdev_get_gpio_in(gpio, J13G_GPIO_PANEL_ESD), 0);
     /* board revision straps: R339 fitted, R333 and R334 fitted: 0b011 = 3 */
@@ -550,8 +555,13 @@ static void j13g_init(MachineState *machine)
     j13g_sysbus(TYPE_SPRD_CP_SIPC, SC8830_IPI_BASE, gic, SC8830_IRQ_SIPC_CPW);
 
     /* 9. Display */
+    dsi = j13g_sysbus(TYPE_SPRD_DSI, SC8830_DSI_BASE, gic, -1);
+    j13g_link("dsi", dsi);
+    qdev_connect_gpio_out(gpio, J13G_GPIO_LCD_RST,
+                          qdev_get_gpio_in_named(dsi, "panel-reset", 0));
     dev = qdev_new(TYPE_SPRD_DISPC);
     qdev_prop_set_uint32(dev, "boot-fb", J13G_BOOT_FB);
+    object_property_set_link(OBJECT(dev), "dsi", OBJECT(dsi), &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SC8830_LCDC_BASE);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
