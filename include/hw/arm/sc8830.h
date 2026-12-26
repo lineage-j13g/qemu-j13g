@@ -132,6 +132,7 @@ bool sprd_gpu_powered(void);
 #define TYPE_SPRD_ADI       "sprd-adi"
 #define TYPE_SPRD_DISPC     "sprd-dispc"
 #define TYPE_SPRD_DSI       "sprd-dsi"
+#define TYPE_SPRD_AUDIO     "sprd-audio"
 bool sprd_dsi_lit(void *dsi);
 bool sprd_intc_pending(DeviceState *dev);
 void sprd_intc_resync(DeviceState *dev);

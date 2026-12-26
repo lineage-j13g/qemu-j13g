@@ -621,6 +621,12 @@ static void j13g_init(MachineState *machine)
     j13g_link("vsp", j13g_sysbus(TYPE_SPRD_VSP, SC8830_VSP_BASE, gic,
                                  SC8830_IRQ_VSP));
 
+    /* 8c'. Sound, with the DMA controller that serves it */
+    dev = j13g_sysbus(TYPE_SPRD_AUDIO, SC8830_AUDIO_BASE, gic, 50);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0x40020000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, SC8830_DMA0_BASE);
+    j13g_link("audio", dev);
+
     /* 8d. The modem: a silent CP answering SIPC through the IPI doorbell */
     j13g_sysbus(TYPE_SPRD_CP_SIPC, SC8830_IPI_BASE, gic, SC8830_IRQ_SIPC_CPW);
 
