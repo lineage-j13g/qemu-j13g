@@ -92,6 +92,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SprdAdiState, SPRD_ADI)
 #define ANA_INT_SRC_EIC (1 << 5)
 /* ANA_REGS_GLB (0x800), from __regs_ana_sc2723_glb.h */
 #define ANA_LDO_DCDC_PD 0x810
+#define ANA_DCDC_ARM_VOL 0xa04
 #define ANA_CHIP_ID_LOW 0x93c
 #define ANA_CHIP_ID_HI  0x940
 #define ANA_WR_PROT     0x950
@@ -120,6 +121,7 @@ struct SprdAdiState {
     uint16_t fgu_volt;      /* fuel gauge voltage reading */
     uint16_t fgu_curt;      /* fuel gauge current reading, 8192 is zero */
     bool chg_stop;          /* the charger is held off: the phone discharges */
+    bool vddarm_stuck;      /* the CPU's voltage cannot be raised */
     uint16_t fgu_user;      /* survives a reset */
     int32_t cc_base;        /* charge counter when it was last rebased */
     int64_t cc_time;
@@ -445,6 +447,12 @@ static void sprd_adi_slave_write(void *opaque, hwaddr off, uint64_t val,
         return;
     }
     s->ana[off >> 2] = val;
+    if (off == ANA_DCDC_ARM_VOL) {
+        if (s->vddarm_stuck) {
+            s->ana[off >> 2] = 0x60;
+        }
+        sprd_dvfs_note(2, s->ana[off >> 2]);
+    }
     if (off == ANA_EIC_IEV) {
         for (int n = 0; n < ANA_EIC_NR; n++) {
             sprd_eic_check(s, n);
@@ -479,12 +487,24 @@ static void sprd_adi_reset(DeviceState *dev)
     s->rd_addr = 0;
     s->eic_armed = 0;
     s->ana[ANA_EIC_DATA >> 2] = s->eic_in;
+    s->ana[ANA_DCDC_ARM_VOL >> 2] = 0x80;   /* 1.0 V, as on a phone */
+    sprd_dvfs_note(2, 0x80);
     for (int n = 0; n < ANA_EIC_NR; n++) {
         timer_del(s->eic_timer[n]);
     }
     timer_del(s->wdg_timer);
     qemu_irq_lower(s->irq);
     s->rtc_base = qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND;
+}
+
+static bool sprd_vddarm_get_stuck(Object *obj, Error **errp)
+{
+    return SPRD_ADI(obj)->vddarm_stuck;
+}
+
+static void sprd_vddarm_set_stuck(Object *obj, bool v, Error **errp)
+{
+    SPRD_ADI(obj)->vddarm_stuck = v;
 }
 
 static void sprd_adi_init(Object *obj)
@@ -509,6 +529,8 @@ static void sprd_adi_init(Object *obj)
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint16_ptr(obj, "fgu-volt", &s->fgu_volt,
                                    OBJ_PROP_FLAG_READWRITE);
+    object_property_add_bool(obj, "vddarm-stuck", sprd_vddarm_get_stuck,
+                             sprd_vddarm_set_stuck);
     object_property_add(obj, "fgu-curt", "uint16", NULL, sprd_fgu_curt_set,
                         NULL, s);
     /* no charger (EIC 0); power (2) and volume down (10) read 0 at rest */

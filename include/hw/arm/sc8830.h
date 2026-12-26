@@ -112,6 +112,15 @@
 #define SC8830_IRQ_APTMR2       119  /* APTIMER1 t0 */
 #define SC8830_IRQ_APTMR4       121  /* APTIMER2 t0 */
 
+/*
+ * What a CPU speed change must respect, checked on every register write
+ * (hw/misc/sprd_glb.c).  "what": 0 CA7_CKG_CFG, 1 MPLL_CFG1, 2 vddarm.
+ */
+void sprd_dvfs_note(int what, uint32_t val);
+
+/* the GPU's power domain and bus clock are on; without them a phone hangs */
+bool sprd_gpu_powered(void);
+
 /* QOM type names */
 #define TYPE_SPRD_UART      "sprd-uart"
 #define TYPE_SPRD_TIMER     "sprd-timer"

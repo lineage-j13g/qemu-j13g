@@ -67,6 +67,7 @@ static const J13gRegBlock j13g_reg_blocks[] = {
     { "ahb",     SC8830_AHB_BASE,     0x10000 },
     { "dsi",     SC8830_DSI_BASE,     0x1000 },
     { "gspmmu",  SC8830_GSPMMU_BASE,  0x10000 },
+    { "ddrc",    0x30000000,          0x1000 },
     { "pub",     SC8830_PUB_BASE,     0x10000 },
     { "audio",   SC8830_AUDIO_BASE,   0x2000 },
     { "i2c-aon", SC8830_I2C_AON_BASE, 0x1000 },
@@ -455,6 +456,9 @@ static void j13g_init(MachineState *machine)
                                                               NULL, n));
             }
         }
+        if (b->base == SC8830_AHB_BASE || b->base == SC8830_THM_BASE) {
+            j13g_link(b->kind, dev);
+        }
         if (b->base == SC8830_AHB_BASE) {
             j13g_release_bh = qemu_bh_new(j13g_release_bh_cb, NULL);
             sprd_regs_set_standby_cb(dev, j13g_ca7_standby, NULL);
@@ -528,8 +532,9 @@ static void j13g_init(MachineState *machine)
 
     j13g_i2c(gic, gpio, adi);
 
-    /* 8c. Mali-400 MP1 (register level: the driver probes, nothing renders) */
-    j13g_sysbus(TYPE_MALI400, SC8830_MALI_BASE, gic, SC8830_IRQ_GPU);
+    /* 8c. Mali-400 MP1: jobs run, but only the clearing of a frame shows */
+    j13g_link("gpu", j13g_sysbus(TYPE_MALI400, SC8830_MALI_BASE, gic,
+                                 SC8830_IRQ_GPU));
 
     /* 8d. The modem: a silent CP answering SIPC through the IPI doorbell */
     j13g_sysbus(TYPE_SPRD_CP_SIPC, SC8830_IPI_BASE, gic, SC8830_IRQ_SIPC_CPW);

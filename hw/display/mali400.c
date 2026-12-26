@@ -1,11 +1,15 @@
 /*
- * ARM Mali-400 MP1 GPU, register level only (no rendering).
+ * ARM Mali-400 MP1 GPU, register level.
  *
  * Enough of the GP, L2 cache, PMU, both MMUs and PP0 for the r4p1
  * "mali-utgard" kernel driver (drivers/gpu/mali400/r4p1 in the j13g
  * kernel) to probe, reset its cores, run its power management and accept
- * jobs.  Jobs are not executed: a GP or PP start completes immediately, so
- * GLES clients get no real output.  Layout (SC7727S, base 0x60000000):
+ * jobs; and for Linux' "lima".  Shaders and triangles are not executed.  A job
+ * takes 1 ms, during which the addresses it was given are looked up through
+ * the MMU's page tables, and a PP job fills its 32-bit colour buffers with the
+ * clear colour.  A missing page raises the MMU's page fault and the job stops
+ * there.  An access while the GPU's power domain or bus clock is off, which
+ * hangs a phone, is reported and counted.  Layout (SC7727S, base 0x60000000):
  *   +0x0000 GP       +0x1000 L2 cache   +0x2000 PMU
  *   +0x3000 GP MMU   +0x4000 PP0 MMU    +0x8000 PP0 (mgmt at +0x1000)
  * All interrupt sources share one line (SC8830 SPI 39).
@@ -18,6 +22,9 @@
 #include "hw/irq.h"
 #include "migration/vmstate.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
+#include "qemu/timer.h"
+#include "exec/address-spaces.h"
 #include "qemu/module.h"
 #include "qom/object.h"
 #include "hw/arm/sc8830.h"
@@ -60,11 +67,13 @@
 #define MMU_DTE_ADDR        0x00
 #define MMU_STATUS          0x04
 #define MMU_COMMAND         0x08
+#define MMU_FAULT_ADDR      0x0c
 #define MMU_INT_RAWSTAT     0x14
 #define MMU_INT_CLEAR       0x18
 #define MMU_INT_MASK        0x1c
 #define MMU_INT_STATUS      0x20
 #define MMU_ST_PAGING       (1u << 0)
+#define MMU_ST_FAULT        (1u << 1)
 #define MMU_ST_STALL        (1u << 2)
 #define MMU_ST_IDLE         (1u << 3)
 #define MMU_ST_REPLAY_EMPTY (1u << 4)
@@ -104,7 +113,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(Mali400State, MALI400)
 
 typedef struct MaliMmu {
-    uint32_t dte, status, rawstat, mask;
+    uint32_t dte, status, rawstat, mask, fault;
 } MaliMmu;
 
 struct Mali400State {
@@ -119,6 +128,11 @@ struct Mali400State {
     MaliMmu mmu[2];
     uint32_t pp[0x1100 / 4];
     uint32_t pp_raw, pp_mask, pp_status;
+
+    QEMUTimer *gp_timer, *pp_timer;
+    uint32_t gp_cmd;
+    uint32_t off_errors, jobs, faults;
+    uint32_t hang, stray;   /* jobs to come that never end / miss their page */
 };
 
 static void mali_update_irq(Mali400State *s)
@@ -136,6 +150,7 @@ static uint32_t mali_mmu_read(MaliMmu *m, hwaddr off)
     switch (off) {
     case MMU_DTE_ADDR:   return m->dte;
     case MMU_STATUS:     return m->status | MMU_ST_IDLE | MMU_ST_REPLAY_EMPTY;
+    case MMU_FAULT_ADDR: return m->fault;
     case MMU_INT_RAWSTAT: return m->rawstat;
     case MMU_INT_MASK:   return m->mask;
     case MMU_INT_STATUS: return m->rawstat & m->mask;
@@ -169,11 +184,145 @@ static void mali_mmu_write(MaliMmu *m, hwaddr off, uint32_t val)
     }
 }
 
+/* two levels of 1024 entries; false raises the page fault */
+static bool mali_translate(Mali400State *s, int n, uint32_t va, hwaddr *pa)
+{
+    MaliMmu *m = &s->mmu[n];
+    uint32_t e;
+
+    if (!(m->status & MMU_ST_PAGING)) {
+        *pa = va;
+        return true;
+    }
+    e = address_space_ldl_le(&address_space_memory, m->dte + (va >> 22) * 4,
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+    if (e & 1) {
+        e = address_space_ldl_le(&address_space_memory, (e & ~0xfffu) +
+                                 ((va >> 12) & 0x3ff) * 4,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+        if (e & 1) {
+            *pa = (e & ~0xfffu) | (va & 0xfff);
+            return true;
+        }
+    }
+    m->fault = va;
+    m->status |= MMU_ST_FAULT;
+    m->rawstat |= 1;
+    s->faults++;
+    mali_update_irq(s);
+    return false;
+}
+
+static bool mali_job_hangs(Mali400State *s)
+{
+    s->jobs++;
+    if (s->hang) {
+        s->hang--;
+        return true;
+    }
+    return false;
+}
+
+static void mali_gp_done(void *opaque)
+{
+    Mali400State *s = opaque;
+    hwaddr pa;
+
+    if (mali_job_hangs(s)) {
+        return;
+    }
+    /* command lists: VS at 0x00-0x04, PLBU at 0x08-0x0c */
+    for (int i = 0; i < 2; i++) {
+        if (s->gp_cmd & (1u << i)) {
+            for (uint32_t va = s->gp[i * 2]; va < s->gp[i * 2 + 1];
+                 va += 0x1000) {
+                if (!mali_translate(s, 0, va, &pa)) {
+                    return;
+                }
+            }
+            s->gp_raw |= i ? GP_IRQ_PLBU_END : GP_IRQ_VS_END;
+        }
+    }
+    s->gp_status &= ~0xau;
+    mali_update_irq(s);
+}
+
+static void mali_pp_done(void *opaque)
+{
+    Mali400State *s = opaque;
+    uint32_t w = (s->pp[10] & 0xffff) + 1, h = (s->pp[11] & 0xffff) + 1;
+    hwaddr pa;
+
+    if (mali_job_hangs(s)) {
+        return;
+    }
+    if (s->stray) {
+        s->stray--;
+        mali_translate(s, 1, 0xfff00000, &pa);
+        return;
+    }
+    /* polygon list and render state */
+    if (!mali_translate(s, 1, s->pp[0], &pa) ||
+        !mali_translate(s, 1, s->pp[1], &pa)) {
+        return;
+    }
+    for (int n = 0; n < 3; n++) {
+        const uint32_t *wb = &s->pp[(0x100 * (n + 1)) / 4];
+        bool tiled = wb[4] == 2;
+        uint32_t color = s->pp[6];
+        uint32_t line, lines;
+        g_autofree uint32_t *buf = NULL;
+
+        /* colour buffers only, in one of the 32-bit formats */
+        if (wb[0] != 2 || wb[2] != 0x03) {
+            continue;
+        }
+        /* the clear colour is R,G,B,A in memory, the format B,G,R,A */
+        if (!(wb[6] & 4)) {
+            color = (color & 0xff00ff00) | (color >> 16 & 0xff) |
+                    (color & 0xff) << 16;
+        }
+        line = tiled ? wb[5] * 16 * 16 * 4 : wb[5] * 8;
+        lines = tiled ? (h + 15) / 16 : h;
+        buf = g_new(uint32_t, 1024);
+        for (int i = 0; i < 1024; i++) {
+            buf[i] = color;
+        }
+        for (uint32_t y = 0; y < lines; y++) {
+            uint32_t va = wb[1] + y * line, left = tiled ? line : w * 4;
+
+            while (left) {
+                uint32_t part = MIN(left, 0x1000 - (va & 0xfff));
+
+                if (!mali_translate(s, 1, va, &pa)) {
+                    return;
+                }
+                address_space_write(&address_space_memory, pa,
+                                    MEMTXATTRS_UNSPECIFIED, buf, part);
+                va += part;
+                left -= part;
+            }
+        }
+    }
+    s->pp_status &= ~1u;
+    s->pp_raw |= PP_IRQ_END_OF_FRAME;
+    mali_update_irq(s);
+}
+
+static void mali_check_power(Mali400State *s, hwaddr off)
+{
+    if (!sprd_gpu_powered()) {
+        s->off_errors++;
+        error_report("j13g gpu: access to 0x%x without power", (unsigned)off);
+    }
+}
+
 static uint64_t mali_read(void *opaque, hwaddr off, unsigned size)
 {
     Mali400State *s = opaque;
     hwaddr o;
 
+    mali_check_power(s, off);
     if (off < BLK_L2) {
         switch (off) {
         case GP_INT_RAWSTAT: return s->gp_raw;
@@ -222,10 +371,12 @@ static void mali_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     Mali400State *s = opaque;
     hwaddr o;
 
+    mali_check_power(s, off);
     if (off < BLK_L2) {
         switch (off) {
         case GP_CMD:
             if (val & (GP_CMD_RESET | GP_CMD_SOFT_RESET)) {
+                timer_del(s->gp_timer);
                 s->gp_status = 0;
                 s->gp_raw |= GP_IRQ_RESET_DONE;
             }
@@ -236,12 +387,11 @@ static void mali_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             if (val & GP_CMD_FORCE_HANG) {
                 s->gp_raw |= GP_IRQ_FORCE_HANG;
             }
-            /* no geometry processor: job lists finish at once */
-            if (val & GP_CMD_START_VS) {
-                s->gp_raw |= GP_IRQ_VS_END;
-            }
-            if (val & GP_CMD_START_PLBU) {
-                s->gp_raw |= GP_IRQ_PLBU_END;
+            if (val & (GP_CMD_START_VS | GP_CMD_START_PLBU)) {
+                s->gp_cmd = val & 3;
+                s->gp_status |= (val & 1) << 1 | (val & 2) << 2;
+                timer_mod(s->gp_timer,
+                          qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 1000);
             }
             break;
         case GP_INT_RAWSTAT: s->gp_raw |= val; break;
@@ -283,6 +433,9 @@ static void mali_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         o = off - BLK_PP;
         switch (o) {
         case PP_CTRL_MGMT:
+            if (val & (PP_CTRL_SOFT_RESET | PP_CTRL_FORCE_RESET)) {
+                timer_del(s->pp_timer);
+            }
             if (val & PP_CTRL_SOFT_RESET) {
                 s->pp_status = 0;
                 s->pp_raw = PP_IRQ_RESET_DONE;  /* driver wants exactly this */
@@ -296,7 +449,9 @@ static void mali_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                 s->pp_raw |= PP_IRQ_BUS_STOP;
             }
             if (val & PP_CTRL_START) {
-                s->pp_raw |= PP_IRQ_END_OF_FRAME;   /* no renderer */
+                s->pp_status |= 1;
+                timer_mod(s->pp_timer,
+                          qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 1000);
             }
             break;
         case PP_INT_RAWSTAT: s->pp_raw |= val; break;
@@ -322,6 +477,8 @@ static void mali_reset(DeviceState *dev)
 {
     Mali400State *s = MALI400(dev);
 
+    timer_del(s->gp_timer);
+    timer_del(s->pp_timer);
     memset(s->gp, 0, sizeof(s->gp));
     memset(s->l2, 0, sizeof(s->l2));
     memset(s->pp, 0, sizeof(s->pp));
@@ -342,6 +499,17 @@ static void mali_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &mali_ops, s, TYPE_MALI400, 0x10000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    s->gp_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, mali_gp_done, s);
+    s->pp_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, mali_pp_done, s);
+    object_property_add_uint32_ptr(obj, "off-errors", &s->off_errors,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "jobs", &s->jobs, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "faults", &s->faults,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "stray", &s->stray,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "hang", &s->hang,
+                                   OBJ_PROP_FLAG_READWRITE);
 }
 
 static const VMStateDescription vmstate_mali_mmu = {
@@ -386,7 +554,7 @@ static void mali_class_init(ObjectClass *klass, void *data)
 
     device_class_set_legacy_reset(dc, mali_reset);
     dc->vmsd = &vmstate_mali;
-    dc->desc = "ARM Mali-400 MP1 (register level, no rendering)";
+    dc->desc = "ARM Mali-400 MP1 (clears frames, does not draw)";
 }
 
 static const TypeInfo mali_info = {

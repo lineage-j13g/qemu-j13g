@@ -18,11 +18,13 @@
  */
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qom/object.h"
@@ -58,6 +60,13 @@ static const SprdRegQuirk sprd_reg_quirks[] = {
     { "aonapb", 0x3004, 0, 0x03100029 },     /* DPLL_CFG */
     { "aonapb", 0x3070, 0, 0x2762746e },     /* MPLL_CFG1 */
     { "aonapb", 0x3074, 0, 0xc4ec445e },     /* DPLL_CFG1 */
+    /* the boot loader leaves the GPU's bus clock on */
+    { "aonapb", 0x0000, 0, 0x7e71df08 },
+    /* CPU clock from MPLL, undivided; MPLL requested by the AP */
+    { "ahb",    0x3000, 0, 0x00000106 },
+    { "pmu",    0x0094, 0, 0x00000001 },
+    /* memory controller: automatic power-down */
+    { "ddrc",   0x0030, 0, 0x00000002 },
     /*
      * DSI host (Synopsys DWC MIPI-DSI 1.21a, sprdfb/dsi_1_21a): VERSION @0x00
      * must match on every re-init (TWRP blanks/unblanks the panel);
@@ -171,6 +180,112 @@ static uint32_t sprd_pmu_status0(SprdRegsState *s)
     return v;
 }
 
+/*
+ * CPU clock, PLL and voltage are only right in a certain order.  A phone that
+ * gets it wrong hangs, sometimes; here every slip is counted.
+ */
+static struct {
+    uint32_t ckg, mpll, vol;
+    int64_t pll_ready;      /* ns */
+    uint32_t changes, errors, max_khz, min_khz, gpu_errors;
+} dvfs = { .ckg = 0x106, .mpll = 0x2762746e, .vol = 0x80 };
+
+static unsigned dvfs_pll_khz(uint32_t v)
+{
+    return (v & 0x3f) * 26000 + (((uint64_t)(v >> 12) * 26000) >> 20);
+}
+
+static unsigned dvfs_cpu_khz(void)
+{
+    unsigned khz;
+
+    switch (dvfs.ckg & 7) {
+    case 0: khz = 26000; break;
+    case 3: khz = 768000; break;
+    case 6: khz = dvfs_pll_khz(dvfs.mpll); break;
+    default: return 0;
+    }
+    return khz / (((dvfs.ckg >> 4) & 7) + 1);
+}
+
+static void dvfs_error(const char *what)
+{
+    dvfs.errors++;
+    error_report("j13g dvfs: %s (ckg %x mpll %x vddarm %x)", what, dvfs.ckg,
+                 dvfs.mpll, dvfs.vol);
+}
+
+void sprd_dvfs_note(int what, uint32_t val)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    unsigned khz, uv;
+
+    switch (what) {
+    case 0:
+        if ((val & 7) == 6 && (dvfs.ckg & 7) != 6 && now < dvfs.pll_ready) {
+            dvfs_error("MPLL selected before it had locked");
+        }
+        dvfs.changes += val != dvfs.ckg;
+        dvfs.ckg = val;
+        break;
+    case 1:
+        if (val != dvfs.mpll) {
+            int step = abs((int)dvfs_pll_khz(val) -
+                           (int)dvfs_pll_khz(dvfs.mpll));
+
+            if ((dvfs.ckg & 7) == 6) {
+                dvfs_error("MPLL changed while the CPU runs from it");
+            }
+            if ((val ^ dvfs.mpll) & 0xfc0) {
+                dvfs_error("other bits of MPLL_CFG1 changed");
+            }
+            dvfs.pll_ready = now + step / 2;      /* 50 us/100 MHz */
+        }
+        dvfs.mpll = val;
+        break;
+    case 2:
+        if (abs((int)(val & 0x3ff) - (int)(dvfs.vol & 0x3ff)) > 8) {
+            dvfs_error("voltage jumped by more than 25 mV");
+        }
+        dvfs.vol = val;
+        break;
+    }
+    khz = dvfs_cpu_khz();
+    uv = 600000 + (dvfs.vol & 0x3ff) * 3125;
+    if (!khz || khz > 1200000 ||
+        uv < (khz > 1000000 ? 1000000 : 900000) || uv > 1000000) {
+        dvfs_error("clock and voltage do not fit");
+    }
+    dvfs.max_khz = MAX(dvfs.max_khz, khz);
+    dvfs.min_khz = dvfs.min_khz ? MIN(dvfs.min_khz, khz) : khz;
+}
+
+static char *sprd_dvfs_get(Object *obj, Error **errp)
+{
+    return g_strdup_printf("khz=%u uv=%u changes=%u errors=%u min=%u max=%u "
+                           "gpu_errors=%u",
+                           dvfs_cpu_khz(), 600000 + (dvfs.vol & 0x3ff) * 3125,
+                           dvfs.changes, dvfs.errors, dvfs.min_khz,
+                           dvfs.max_khz, dvfs.gpu_errors);
+}
+
+static SprdRegsState *glb_pmu, *glb_aon;
+
+bool sprd_gpu_powered(void)
+{
+    return glb_pmu && glb_aon &&
+           !(glb_pmu->regs[0x20 >> 2] & PMU_PD_FORCE_SHUTDOWN) &&
+           (glb_aon->regs[0] & (1u << 27));
+}
+
+static void sprd_gpuapb_check(SprdRegsState *s)
+{
+    if (s->kind && !strcmp(s->kind, "gpuapb") && !sprd_gpu_powered()) {
+        dvfs.gpu_errors++;
+        error_report("j13g gpu: clock selector used without power");
+    }
+}
+
 static uint64_t sprd_regs_read(void *opaque, hwaddr off, unsigned size)
 {
     SprdRegsState *s = opaque;
@@ -180,6 +295,7 @@ static uint64_t sprd_regs_read(void *opaque, hwaddr off, unsigned size)
     if (off + 4 > s->size) {
         return 0;
     }
+    sprd_gpuapb_check(s);
     v = s->regs[off >> 2];
     if (s->kind && !strcmp(s->kind, "pmu") && off == PMU_PWR_STATUS0_DBG) {
         v = sprd_pmu_status0(s);
@@ -215,6 +331,7 @@ static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
     if (off + 4 > s->size) {
         return;
     }
+    sprd_gpuapb_check(s);
     if (s->setclr && off >= SPRD_REG_SET && off < SPRD_REG_CLR + SPRD_REG_SET) {
         /*
          * Global register blocks mirror every register at +0x1000 (write 1
@@ -233,6 +350,12 @@ static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
     qemu_log_mask(LOG_UNIMP, "%s[%s]: write 0x%04" HWADDR_PRIx " = 0x%08x\n",
                   TYPE_SPRD_REGS, s->kind ? s->kind : "?", off,
                   (uint32_t)val);
+    if (s->kind && !strcmp(s->kind, "ahb") && off == 0x3000) {
+        sprd_dvfs_note(0, val);
+    }
+    if (s->kind && !strcmp(s->kind, "aonapb") && off == 0x3070) {
+        sprd_dvfs_note(1, val);
+    }
     if (s->kind && !strcmp(s->kind, "pmu") && off >= 0x08 && off <= 0x10) {
         /* PD_CA7_C1..C3_CFG: platsmp powerdown_cpus() forcing a core off */
         unsigned n = off / 4 - 1;
@@ -281,6 +404,13 @@ static void sprd_regs_reset(DeviceState *dev)
             s->regs[q->offset >> 2] = q->reset;
         }
     }
+    if (s->kind && !strcmp(s->kind, "ahb")) {
+        dvfs.ckg = 0x106;
+    }
+    if (s->kind && !strcmp(s->kind, "aonapb")) {
+        dvfs.mpll = 0x2762746e;
+        dvfs.pll_ready = 0;
+    }
 }
 
 static void sprd_regs_realize(DeviceState *dev, Error **errp)
@@ -292,6 +422,12 @@ static void sprd_regs_realize(DeviceState *dev, Error **errp)
         return;
     }
     s->regs = g_new0(uint32_t, s->size / 4);
+    if (s->kind && !strcmp(s->kind, "pmu")) {
+        glb_pmu = s;
+    }
+    if (s->kind && !strcmp(s->kind, "aonapb")) {
+        glb_aon = s;
+    }
     memory_region_init_io(&s->iomem, OBJECT(dev), &sprd_regs_ops, s,
                           s->kind ? s->kind : TYPE_SPRD_REGS, s->size);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
@@ -315,11 +451,26 @@ static Property sprd_regs_props[] = {
     DEFINE_PROP_END_OF_LIST(),
 };
 
+/* for tests: offset << 16 | value, as if the hardware had changed it */
+static void sprd_regs_poke(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
+{
+    SprdRegsState *s = SPRD_REGS(obj);
+    uint32_t val;
+
+    if (visit_type_uint32(v, name, &val, errp) && (val >> 16) < s->size) {
+        s->regs[val >> 18] = val & 0xffff;
+    }
+}
+
 static void sprd_regs_class_init(ObjectClass *oc, void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = sprd_regs_realize;
+    object_class_property_add(oc, "poke", "uint32", NULL, sprd_regs_poke,
+                              NULL, NULL);
+    object_class_property_add_str(oc, "dvfs", sprd_dvfs_get, NULL);
     device_class_set_legacy_reset(dc, sprd_regs_reset);
     device_class_set_props(dc, sprd_regs_props);
 }
