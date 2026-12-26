@@ -18,10 +18,11 @@
  *    modem boot HANDSHAKE and RESET_RET, and its control channels (10, 14)
  *    have every command acknowledged (cmd << 16), so the ALSA cards
  *    register and open/close/start/stop complete.  PCM is discarded.
- *  - sbuf channels (spipe 4, slog 5, stty 6) are only initialised.
+ *  - sbuf channels (spipe 4, slog 5, stty 6): AT commands on any stty pipe
+ *    get plausible answers, AT+FILL=<bytes> sends a known pattern and
+ *    AT+DIE crashes the modem.  Data on spipe pipes comes back as an echo.
  *
- * No radio, no AT commands, no network: a RIL would see a modem that never
- * registers.
+ * No radio and no network.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -90,6 +91,9 @@ struct SprdCpSipcState {
     uint32_t regs[0x1000 / 4];
     uint32_t smem[SMSG_CH_NR];      /* channel smem address, 0 = not ready */
     bool open[SMSG_CH_NR];
+    char line[32][128];             /* AT command so far, by stty pipe */
+    uint32_t fill[32], filled[32];
+    int sfun;
 };
 
 static uint32_t cp_ld(hwaddr a)
@@ -207,6 +211,145 @@ static void cp_sblock_recv(SprdCpSipcState *s, uint8_t ch)
     }
 }
 
+/* ---- pipes; the AP's tx is our input ---- */
+#define CH_PIPE             4
+#define CH_TTY              6
+#define SBUF_EVENT_WRPTR    1
+#define SBUF_EVENT_RDPTR    2
+enum { P_TX_ADDR, P_TX_SIZE, P_TX_RD, P_TX_WR,
+       P_RX_ADDR, P_RX_SIZE, P_RX_RD, P_RX_WR };
+
+static hwaddr cp_pipe(SprdCpSipcState *s, uint8_t ch, uint32_t n, int reg)
+{
+    return s->smem[ch] + 4 + n * 32 + reg * 4;
+}
+
+static uint32_t cp_pipe_out(SprdCpSipcState *s, uint8_t ch, uint32_t n,
+                            const uint8_t *buf, uint32_t len)
+{
+    uint32_t addr = cp_ld(cp_pipe(s, ch, n, P_RX_ADDR));
+    uint32_t size = cp_ld(cp_pipe(s, ch, n, P_RX_SIZE));
+    uint32_t rd = cp_ld(cp_pipe(s, ch, n, P_RX_RD));
+    uint32_t wr = cp_ld(cp_pipe(s, ch, n, P_RX_WR));
+    bool empty = rd == wr;
+    uint32_t i;
+
+    for (i = 0; i < len && wr - rd < size; i++, wr++) {
+        address_space_stb(&address_space_memory, addr + wr % size, buf[i],
+                          MEMTXATTRS_UNSPECIFIED, NULL);
+    }
+    if (i) {
+        cp_st(cp_pipe(s, ch, n, P_RX_WR), wr);
+        /* like the firmware, only tell when there was nothing before */
+        if (empty) {
+            cp_smsg_send(s, ch, SMSG_TYPE_EVENT, SBUF_EVENT_WRPTR, n);
+        }
+    }
+    return i;
+}
+
+static void cp_fill(SprdCpSipcState *s, uint32_t n)
+{
+    while (s->filled[n] < s->fill[n]) {
+        uint8_t b = (s->filled[n] * 7) ^ (s->filled[n] >> 8);
+
+        if (!cp_pipe_out(s, CH_TTY, n, &b, 1)) {
+            return;                 /* full: go on when the AP has read */
+        }
+        s->filled[n]++;
+    }
+    s->fill[n] = 0;
+}
+
+static void cp_at(SprdCpSipcState *s, uint32_t n)
+{
+    static const struct { const char *cmd, *answer; } at[] = {
+        { "AT", "" }, { "ATE0", "" }, { "AT+CMEE=1", "" },
+        { "AT+CGMR", "\r\nEmulated modem, no radio\r\n" },
+        { "AT+CPIN?", "\r\n+CPIN: READY\r\n" },
+        { "AT+CSQ", "\r\n+CSQ: 21,99\r\n" },
+        { "AT+CREG?", "\r\n+CREG: 0,1\r\n" },
+        { "AT+COPS?", "\r\n+COPS: 0,2,\"00101\",2\r\n" },
+        { "AT+SFUN=2", "" }, { "AT+SFUN=4", "" }, { "AT+SFUN=5", "" },
+        { "AT+SFUN=3", "" },
+    };
+    char *l = s->line[n];
+    const char *end = "\r\nERROR\r\n";
+
+    if (!strcmp(l, "AT+DIE")) {
+        cp_smsg_send(s, 0, 12, 0, 0);
+        l[0] = 0;
+        return;
+    }
+    if (!strncmp(l, "AT+FILL=", 8)) {
+        s->fill[n] = atoi(l + 8);
+        s->filled[n] = 0;
+        cp_fill(s, n);
+        l[0] = 0;
+        return;
+    }
+    for (int i = 0; i < ARRAY_SIZE(at); i++) {
+        if (!strcmp(l, at[i].cmd)) {
+            cp_pipe_out(s, CH_TTY, n, (const uint8_t *)at[i].answer,
+                        strlen(at[i].answer));
+            end = "\r\nOK\r\n";
+        }
+    }
+    cp_pipe_out(s, CH_TTY, n, (const uint8_t *)end, strlen(end));
+    l[0] = 0;
+}
+
+static void cp_sbuf_event(SprdCpSipcState *s, uint8_t ch, uint16_t flag,
+                          uint32_t n)
+{
+    uint32_t addr, size, rd, wr;
+    bool full;
+
+    if (!s->smem[ch] || n >= cp_ld(s->smem[ch])) {
+        return;
+    }
+    if (flag == SBUF_EVENT_RDPTR) {
+        if (ch == CH_TTY && s->fill[n]) {
+            cp_fill(s, n);
+        }
+        if (ch != CH_PIPE) {
+            return;
+        }                               /* go on with the echo */
+    }
+    addr = cp_ld(cp_pipe(s, ch, n, P_TX_ADDR));
+    size = cp_ld(cp_pipe(s, ch, n, P_TX_SIZE));
+    rd = cp_ld(cp_pipe(s, ch, n, P_TX_RD));
+    wr = cp_ld(cp_pipe(s, ch, n, P_TX_WR));
+    full = wr - rd == size;
+    for (; rd != wr; rd++) {
+        uint8_t b = address_space_ldub(&address_space_memory,
+                                       addr + rd % size,
+                                       MEMTXATTRS_UNSPECIFIED, NULL);
+        size_t l;
+
+        if (ch == CH_PIPE) {
+            if (!cp_pipe_out(s, ch, n, &b, 1)) {
+                break;
+            }
+            continue;
+        }
+        if (ch != CH_TTY || n >= 32) {
+            continue;
+        }
+        l = strlen(s->line[n]);
+        if (b == '\r') {
+            cp_at(s, n);
+        } else if (b != '\n' && l < sizeof(s->line[n]) - 1) {
+            s->line[n][l] = b;
+            s->line[n][l + 1] = 0;
+        }
+    }
+    cp_st(cp_pipe(s, ch, n, P_TX_RD), rd);
+    if (full) {
+        cp_smsg_send(s, ch, SMSG_TYPE_EVENT, SBUF_EVENT_RDPTR, n);
+    }
+}
+
 static void cp_handle(SprdCpSipcState *s, uint8_t ch, uint8_t type,
                       uint16_t flag, uint32_t value)
 {
@@ -240,6 +383,8 @@ static void cp_handle(SprdCpSipcState *s, uint8_t ch, uint8_t type,
     case SMSG_TYPE_EVENT:
         if (!cp_is_sbuf(ch) && flag == SBLOCK_EVENT_SEND) {
             cp_sblock_recv(s, ch);
+        } else if (cp_is_sbuf(ch)) {
+            cp_sbuf_event(s, ch, flag, value);
         }
         break;
     case SMSG_TYPE_CMD:
@@ -306,6 +451,8 @@ static void cp_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->smem, 0, sizeof(s->smem));
     memset(s->open, 0, sizeof(s->open));
+    memset(s->line, 0, sizeof(s->line));
+    memset(s->fill, 0, sizeof(s->fill));
     qemu_set_irq(s->irq, 0);
 }
 
