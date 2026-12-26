@@ -47,6 +47,8 @@ struct SprdAudioState {
     int peak;
     int16_t air[FRAMES];        /* what the speaker does to the microphone */
     int64_t t_air;
+    uint32_t line;              /* level at the line input, set by a test */
+    uint32_t line_phase;
     char missing[160];
 };
 
@@ -151,7 +153,8 @@ static bool hears(SprdAudioState *s)
     need(s, (cdc1 & 0x3300) == 0x3300, "PGA");
     need(s, !(cdc1 & 0xca8), "ADC pd/bypass");
     need(s, ((c & 0x8400) == 0x8400 && (ana(0x604) & 0x200)) ||
-            ((c & 0x2100) == 0x2100 && (ana(0x600) & 0x80)), "mic");
+            ((c & 0x2100) == 0x2100 && (ana(0x600) & 0x80)) ||
+            (c & 0x880) == 0x880, "mic");
     return !s->missing[0];
 }
 
@@ -243,6 +246,12 @@ static void pair(SprdAudioState *s, int dir)
                 now - s->t_air < 20 * SCALE_MS ? s->air[i] / 2 :
                 8000 * sin(s->phase * M_PI / 25);
             s->phase = (s->phase + 1) % 50;
+            /* 600 Hz left, 1200 Hz right at 48 kHz */
+            if (on && (ana(0x630) & 0x880) == 0x880) {
+                b[0][i] = s->line * sin(s->line_phase * M_PI / 40);
+                b[1][i] = s->line * sin(s->line_phase * M_PI / 20);
+                s->line_phase = (s->line_phase + 1) % 80;
+            }
         }
     }
     for (int k = 0; k < 2; k++) {
@@ -455,6 +464,8 @@ static void sprd_audio_init(Object *obj)
     if (f) {
         s->out = fopen(f, "wb");
     }
+    object_property_add_uint32_ptr(obj, "line", &s->line,
+                                   OBJ_PROP_FLAG_READWRITE);
     object_property_add(obj, "state", "str", sprd_audio_state, NULL, NULL,
                         NULL);
 }
