@@ -63,7 +63,7 @@ static const SprdRegQuirk sprd_reg_quirks[] = {
     /* the boot loader leaves the GPU's bus clock on */
     { "aonapb", 0x0000, 0, 0x7e71df08 },
     /* CPU clock from MPLL, undivided; MPLL requested by the AP */
-    { "ahb",    0x3000, 0, 0x00000106 },
+    { "ahb",    0x3000, 0, 0x00050206 },
     { "pmu",    0x0094, 0, 0x00000001 },
     /* memory controller: automatic power-down */
     { "ddrc",   0x0030, 0, 0x00000002 },
@@ -188,7 +188,7 @@ static struct {
     uint32_t ckg, mpll, vol;
     int64_t pll_ready;      /* ns */
     uint32_t changes, errors, max_khz, min_khz, gpu_errors;
-} dvfs = { .ckg = 0x106, .mpll = 0x2762746e, .vol = 0x80 };
+} dvfs = { .ckg = 0x50206, .mpll = 0x2762746e, .vol = 0x80 };
 
 static unsigned dvfs_pll_khz(uint32_t v)
 {
@@ -405,7 +405,7 @@ static void sprd_regs_reset(DeviceState *dev)
         }
     }
     if (s->kind && !strcmp(s->kind, "ahb")) {
-        dvfs.ckg = 0x106;
+        dvfs.ckg = 0x50206;
     }
     if (s->kind && !strcmp(s->kind, "aonapb")) {
         dvfs.mpll = 0x2762746e;

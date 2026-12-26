@@ -100,7 +100,7 @@
 #define MALI400_GP_VERSION  0x0b070101
 #define MALI400_PP_VERSION  0xcd070101
 #define MALI400_L2_VERSION  0xcac20101
-#define MALI400_L2_SIZE     0x07120206  /* 128K, 4-way, 64B lines, 32-bit */
+#define MALI400_L2_SIZE     0x060f0206  /* 32K, 4-way, 64B lines, 64-bit; read on a phone */
 
 #define BLK_GP      0x0000
 #define BLK_L2      0x1000
