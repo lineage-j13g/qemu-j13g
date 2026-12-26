@@ -142,6 +142,8 @@ void j13g_mcu_pause(uint32_t val);
 #define TYPE_J13G_I2C_REGS  "j13g-i2c-regs"
 #define TYPE_ZINITIX_BT432  "zinitix-bt432"
 #define TYPE_SPRD_VSP           "sprd-vsp"
+#define TYPE_SPRD_DCAM          "sprd-dcam"
+#define TYPE_J13G_CAM_SENSOR    "j13g-camera-sensor"
 #define TYPE_MALI400        "mali400-mp1"
 #define TYPE_SPRD_CP_SIPC   "sprd-cp-sipc"
 #define TYPE_SPRD_INTC      "sprd-intc"

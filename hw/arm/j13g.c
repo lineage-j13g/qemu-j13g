@@ -81,7 +81,6 @@ static const J13gRegBlock j13g_reg_blocks[] = {
     { "thm",     SC8830_THM_BASE,     0x1000 },
     { "ca7wdg",  SC8830_CA7WDG_BASE,  0x1000 },
     { "gpuapb",  SC8830_GPUAPB_BASE,  0x1000 },
-    { "dcam",    SC8830_DCAM_BASE,    0x10000 },
     { "mmahb",   SC8830_MMAHB_BASE,   0x4000 },
     { "mmckg",   SC8830_MMCKG_BASE,   0x1000 },
     { "apbckg",  SC8830_APBCKG_BASE,  0x1000 },
@@ -357,11 +356,10 @@ static void j13g_link(const char *name, void *obj)
 }
 
 /*
- * I2C buses and the chips on them, per sprd-scx35_j13g_rev02.dts.
- * i2c0 holds only the camera sensor, which is probed when the camera
- * opens; it stays empty (transfers NACK).
+ * I2C buses and the chips on them, per sprd-scx35_j13g_rev02.dts; the two
+ * camera sensors on i2c0 are added in j13g_cameras().
  */
-static void j13g_i2c(DeviceState *gic, DeviceState *gpio, DeviceState *adi)
+static I2CBus *j13g_i2c(DeviceState *gic, DeviceState *gpio, DeviceState *adi)
 {
     I2CBus *bus[4];
     DeviceState *dev, *chg, *muic;
@@ -422,6 +420,40 @@ static void j13g_i2c(DeviceState *gic, DeviceState *gpio, DeviceState *adi)
     qdev_connect_gpio_out_named(muic, "int", 0,
                                 qdev_get_gpio_in(gpio, J13G_GPIO_MUIC_INT));
     j13g_link("muic", muic);
+    return bus[0];
+}
+
+/* SR541 @0x28 and SR200PC20 @0x20 with their standby, reset and supply pins */
+static void j13g_cameras(DeviceState *gic, DeviceState *gpio, I2CBus *bus)
+{
+    static const struct {
+        const char *name;
+        uint8_t addr;
+        int pins[3];
+    } cams[] = {
+        { "back", 0x28, { 188, 186, 165 } }, { "front", 0x20, { 187, 238, -1 } },
+    };
+    DeviceState *dcam = qdev_new(TYPE_SPRD_DCAM), *dev;
+
+    for (int i = 0; i < 2; i++) {
+        dev = qdev_new(TYPE_J13G_CAM_SENSOR);
+        qdev_prop_set_bit(dev, "front", i);
+        qdev_realize_and_unref(dev, BUS(bus), &error_fatal);
+        i2c_slave_set_address(I2C_SLAVE(dev), cams[i].addr);
+        for (int n = 0; n < 3; n++) {
+            if (cams[i].pins[n] >= 0) {
+                qdev_connect_gpio_out(gpio, cams[i].pins[n],
+                                      qdev_get_gpio_in(dev, n));
+            }
+        }
+        object_property_set_link(OBJECT(dcam), cams[i].name, OBJECT(dev),
+                                 &error_fatal);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dcam), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dcam), 0, SC8830_DCAM_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dcam), 1, 0x60c00000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dcam), 0, qdev_get_gpio_in(gic, 45));
+    j13g_link("dcam", dcam);
 }
 
 static void j13g_init(MachineState *machine)
@@ -612,7 +644,7 @@ static void j13g_init(MachineState *machine)
                           qdev_get_gpio_in(gpio, J13G_GPIO_FLIP));
     qdev_realize_and_unref(dev, NULL, &error_fatal);
 
-    j13g_i2c(gic, gpio, adi);
+    j13g_cameras(gic, gpio, j13g_i2c(gic, gpio, adi));
 
     /* 8c. Mali-400 MP1: jobs run, but only the clearing of a frame shows */
     j13g_link("gpu", j13g_sysbus(TYPE_MALI400, SC8830_MALI_BASE, gic,
