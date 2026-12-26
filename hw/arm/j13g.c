@@ -121,6 +121,74 @@ static void j13g_modify_dtb(const struct arm_boot_info *info, void *fdt)
 #define J13G_MPIDR(n)   (0xf00 | (n))
 #define J13G_CPU_JUMP   (SC8830_AHB_BASE + 0x18)   /* CPU_JUMP_VADDR, +4*n */
 
+/*
+ * Deep sleep.  Once the last core waits with everything set up for it, the
+ * CPU cluster loses its power, and with it the GIC and all core registers.  An
+ * interrupt that INTC lets through brings core 0 back at the reset vector.
+ */
+static DeviceState *j13g_gic, *j13g_intc;
+static QEMUTimer *j13g_ds_timer;
+static uint32_t j13g_pause;
+static bool j13g_cluster_off;
+
+static uint32_t j13g_reg(hwaddr a)
+{
+    return address_space_ldl_le(&address_space_memory, a,
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void j13g_ds_poll(void *opaque)
+{
+    CPUState *cs;
+
+    if (j13g_cluster_off) {
+        if (sprd_intc_pending(j13g_intc)) {
+            j13g_cluster_off = false;
+            sprd_intc_resync(j13g_intc);
+            arm_set_cpu_on(J13G_MPIDR(0), 0, 0, 1, false);
+            return;
+        }
+    } else {
+        if (!(j13g_pause & 4)) {
+            return;
+        }
+        CPU_FOREACH(cs) {
+            ARMCPU *cpu = ARM_CPU(cs);
+
+            if (cs == first_cpu ? !cs->halted :
+                                  cpu->power_state != PSCI_OFF) {
+                goto again;
+            }
+        }
+        if ((j13g_reg(0x402b0000) & 0x03000000) == 0x01000000 &&
+            (j13g_reg(0x402b0004) & 0x03000000) == 0x01000000 &&
+            !(j13g_reg(0x402b00e8) & 1) && (j13g_reg(0x402b0064) & 1) &&
+            !(j13g_reg(0x20d00000) & 0x1fff) &&
+            !sprd_intc_pending(j13g_intc)) {
+            if (j13g_reg(0x402b006c) & 0x01000000) {
+                error_report("j13g: RAM would lose its controller");
+            }
+            if (j13g_reg(0x20d03000) & 7) {
+                error_report("j13g: CPU will wake up on a stopped PLL");
+            }
+            arm_set_cpu_off(J13G_MPIDR(0));
+            device_cold_reset(j13g_gic);
+            j13g_cluster_off = true;
+        }
+    }
+again:
+    timer_mod(j13g_ds_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+}
+
+void j13g_mcu_pause(uint32_t val)
+{
+    j13g_pause = val;
+    if (val & 4) {
+        timer_mod(j13g_ds_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+    }
+}
+
 static QEMUBH *j13g_release_bh;
 static unsigned j13g_release_pending;
 
@@ -429,7 +497,9 @@ static void j13g_init(MachineState *machine)
     for (int i = 0; i < SC8830_GIC_NUM_IRQ - 32; i++) {
         qdev_connect_gpio_out(intc, i, qdev_get_gpio_in(gic, i));
     }
-    gic = intc;
+    j13g_gic = gic;
+    j13g_intc = gic = intc;
+    j13g_ds_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, j13g_ds_poll, NULL);
 
     /*
      * 4. Catch-all for every other peripheral window, so that a driver

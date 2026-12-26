@@ -105,6 +105,30 @@ static void sprd_intc_set(void *opaque, int spi, int level)
     qemu_set_irq(s->out[spi], level && sprd_intc_enabled(s, spi));
 }
 
+/* an enabled interrupt is waiting: this wakes the chip */
+bool sprd_intc_pending(DeviceState *dev)
+{
+    SprdIntcState *s = SPRD_INTC(dev);
+
+    for (unsigned i = 0; i < NUM_BANKS; i++) {
+        if (s->level[i] & s->en[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* tell a GIC that has lost its power about the lines again */
+void sprd_intc_resync(DeviceState *dev)
+{
+    SprdIntcState *s = SPRD_INTC(dev);
+
+    for (unsigned spi = 0; spi < NUM_SPI; spi++) {
+        qemu_set_irq(s->out[spi], 0);
+    }
+    sprd_intc_update(s);
+}
+
 static uint32_t sprd_intc_raw(SprdIntcState *s, unsigned idx)
 {
     uint32_t v = 0;

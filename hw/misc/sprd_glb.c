@@ -327,6 +327,11 @@ static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
         return;
     }
     sprd_gpuapb_check(s);
+    if (s->kind && !strcmp(s->kind, "ahb") && off >= 0x4000) {
+        error_report("j13g: ahb registers at 0x3000 have no mirrors (%#x)",
+                     (int)off);
+        return;
+    }
     if (s->setclr && off >= SPRD_REG_SET && off < SPRD_REG_CLR + SPRD_REG_SET) {
         /*
          * Global register blocks mirror every register at +0x1000 (write 1
@@ -354,6 +359,9 @@ static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
                   (uint32_t)val);
     if (s->kind && !strcmp(s->kind, "ahb") && off == 0x3000) {
         sprd_dvfs_note(0, val);
+    }
+    if (s->kind && !strcmp(s->kind, "ahb") && off == 0x3004) {
+        j13g_mcu_pause(val);
     }
     if (s->kind && !strcmp(s->kind, "aonapb") && off == 0x3070) {
         sprd_dvfs_note(1, val);
