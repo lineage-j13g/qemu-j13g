@@ -225,8 +225,9 @@ static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
      * Like the real Spreadtrum host, report 3.3V, 3.0V and 1.8V: the j13g
      * DTS "host-caps-mask" then leaves 1.8V for eMMC and 3.0V for microSD
      * (QEMU's default lacks 3.0V, so the SD slot had no voltage at all).
+     * It also claims SDR50, SDR104 and DDR50, which no board here can use.
      */
-    qdev_prop_set_uint64(dev, "capareg", 0x077834b4);
+    qdev_prop_set_uint64(dev, "capareg", 0x7077834b4ULL);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(gic, irq));

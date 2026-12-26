@@ -142,7 +142,8 @@ static int bcm_do_command(SDState *sd, SDRequest *req, uint8_t *rsp)
     }
     switch (req->cmd) {
     case 5:
-        r = 0x80000000 | 2 << 28 | 0x00ffff00;
+        /* offers 1.8 V signalling when asked, and then CMD11 gets no answer */
+        r = 0x80000000 | 2 << 28 | 0x00ffff00 | (a & (1 << 24));
         break;
     case 3:
         r = 0x0001 << 16;
@@ -151,6 +152,9 @@ static int bcm_do_command(SDState *sd, SDRequest *req, uint8_t *rsp)
         bcm.selected = (a >> 16) == 1;
         r = 0x1e00;
         break;
+    case 11:
+        error_report("bcm43430: asked for 1.8 V signalling");
+        return 0;
     case 52:
         if (a & (1u << 31)) {
             bcm_wr(fn, (a >> 9) & 0x1ffff, a);

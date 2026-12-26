@@ -341,6 +341,13 @@ static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
         bool set = off < SPRD_REG_CLR;
 
         off &= SPRD_REG_SET - 1;
+        /*
+         * The vendor kernel uses the mirrors of the multimedia block for its
+         * enable register only, and a phone's codec stayed off without that.
+         */
+        if (s->kind && !strcmp(s->kind, "mmahb") && off != 0) {
+            return;
+        }
         val = set ? s->regs[off >> 2] | val : s->regs[off >> 2] & ~val;
     }
     q = sprd_regs_quirk(s, off & ~3);
