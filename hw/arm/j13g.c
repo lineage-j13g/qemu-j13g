@@ -164,7 +164,6 @@ static void j13g_ds_poll(void *opaque)
         if ((j13g_reg(0x402b0000) & 0x03000000) == 0x01000000 &&
             (j13g_reg(0x402b0004) & 0x03000000) == 0x01000000 &&
             !(j13g_reg(0x402b00e8) & 1) && (j13g_reg(0x402b0064) & 1) &&
-            !(j13g_reg(0x20d00000) & 0x1fff) &&
             !sprd_intc_pending(j13g_intc)) {
             if (j13g_reg(0x402b006c) & 0x01000000) {
                 error_report("j13g: RAM would lose its controller");
