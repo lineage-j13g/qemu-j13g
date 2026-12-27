@@ -357,6 +357,15 @@ static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
     qemu_log_mask(LOG_UNIMP, "%s[%s]: write 0x%04" HWADDR_PRIx " = 0x%08x\n",
                   TYPE_SPRD_REGS, s->kind ? s->kind : "?", off,
                   (uint32_t)val);
+    if (s->kind && !strcmp(s->kind, "ahb") && off == 4 && (val & 2) &&
+        !(s->regs[1] & 2)) {
+        Object *dispc = object_property_get_link(qdev_get_machine(), "dispc",
+                                                 NULL);
+
+        if (dispc) {
+            sprd_dispc_soft_reset(DEVICE(dispc));
+        }
+    }
     if (s->kind && !strcmp(s->kind, "ahb") && off == 0x3000) {
         sprd_dvfs_note(0, val);
     }

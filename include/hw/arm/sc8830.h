@@ -134,6 +134,7 @@ bool sprd_gpu_powered(void);
 #define TYPE_SPRD_DSI       "sprd-dsi"
 #define TYPE_SPRD_AUDIO     "sprd-audio"
 bool sprd_dsi_lit(void *dsi);
+void sprd_dispc_soft_reset(DeviceState *dispc);
 bool sprd_intc_pending(DeviceState *dev);
 void sprd_intc_resync(DeviceState *dev);
 void j13g_mcu_pause(uint32_t val);

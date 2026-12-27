@@ -48,6 +48,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SprdDispcState, SPRD_DISPC)
 #define R_IMG_PITCH     0x34
 #define R_IMG_XY        0x38
 #define R_BG            0x3c
+#define R_RSTN          0x08
 #define R_OSD_CTRL      0x40
 #define R_OSD_BASE      0x44
 #define R_OSD_SIZE      0x48
@@ -68,12 +69,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(SprdDispcState, SPRD_DISPC)
 #define R_SHADOW        0xc0
 
 #define INT_DONE        (1 << 0)
+#define INT_ERR         (1 << 2)
 #define INT_UPDATE_DONE (1 << 4)
 #define INT_DPI_VSYNC   (1 << 5)
 
 #define DEFAULT_W       480
 #define DEFAULT_H       800
-#define REFRESH_NS      (NANOSECONDS_PER_SECOND / 60)
+/* what "fault" can do */
+#define FAULT_NO_IRQ    1       /* interrupts never arrive */
+#define FAULT_UNDERFLOW 2       /* the buffer runs dry all the time */
 
 struct SprdDispcState {
     SysBusDevice parent_obj;
@@ -84,7 +88,9 @@ struct SprdDispcState {
 
     uint32_t regs[0x120 / 4];
     uint32_t now[0x90 / 4];     /* what is on the screen */
-    uint32_t frames, updates, bad;
+    uint32_t frames, updates, bad, resets;
+    uint32_t hz;                /* slower than 60 makes any guest "fast" */
+    uint32_t fault;
     uint32_t int_raw;
     uint32_t width, height;
     uint8_t *line;
@@ -95,7 +101,11 @@ struct SprdDispcState {
 
 static void sprd_dispc_update_irq(SprdDispcState *s)
 {
-    qemu_set_irq(s->irq, (s->int_raw & s->regs[R_INT_EN / 4]) != 0);
+    if (s->fault & FAULT_UNDERFLOW) {
+        s->int_raw |= INT_ERR;
+    }
+    qemu_set_irq(s->irq, !(s->fault & FAULT_NO_IRQ) &&
+                 (s->int_raw & s->regs[R_INT_EN / 4]) != 0);
 }
 
 static void sprd_dispc_latch(SprdDispcState *s)
@@ -111,7 +121,9 @@ static void sprd_dispc_vsync(void *opaque)
     SprdDispcState *s = opaque;
     bool run = s->regs[R_CTRL / 4] & CTRL_RUN;
 
-    s->lit = !s->dsi || (sprd_dsi_lit(s->dsi) && run);
+    /* RSTN is wired to the panel's reset on some boards: keep it high */
+    s->lit = !s->dsi || (sprd_dsi_lit(s->dsi) && run &&
+                         (s->regs[R_RSTN / 4] & 1));
     if (run) {
         if (s->regs[R_DPI_CTRL / 4] & DPI_UPDATE) {
             sprd_dispc_latch(s);
@@ -120,7 +132,8 @@ static void sprd_dispc_vsync(void *opaque)
         s->frames++;
     }
     sprd_dispc_update_irq(s);
-    timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + REFRESH_NS);
+    timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              NANOSECONDS_PER_SECOND / (s->hz ? s->hz : 60));
 }
 
 static uint8_t clamp8(int v)
@@ -337,6 +350,18 @@ static void sprd_dispc_write(void *opaque, hwaddr off, uint64_t val,
     sprd_dispc_update_irq(s);
 }
 
+/* AP_AHB's soft reset for this block */
+void sprd_dispc_soft_reset(DeviceState *dev)
+{
+    SprdDispcState *s = SPRD_DISPC(dev);
+
+    memset(s->regs, 0, sizeof(s->regs));
+    memset(s->now, 0, sizeof(s->now));
+    s->int_raw = 0;
+    s->resets++;
+    sprd_dispc_update_irq(s);
+}
+
 static const MemoryRegionOps sprd_dispc_ops = {
     .read = sprd_dispc_read,
     .write = sprd_dispc_write,
@@ -360,6 +385,7 @@ static void sprd_dispc_reset(DeviceState *dev)
          * and in false colours), at the address it passes as lcd_base.
          */
         s->regs[R_CTRL / 4] = 0xd1;      /* read on a phone */
+        s->regs[R_RSTN / 4] = 1;
         s->regs[R_SIZE_XY / 4] = DEFAULT_H << 16 | DEFAULT_W;
         s->regs[R_OSD_CTRL / 4] = 2 << 8 | 5 << 4 | 1 << 2 | 1;
         s->regs[R_OSD_BASE / 4] = s->boot_fb;
@@ -376,7 +402,8 @@ static void sprd_dispc_reset(DeviceState *dev)
         s->regs[0x88 / 4] = 0x01000c04;
         memcpy(s->now, s->regs, sizeof(s->now));
     }
-    timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + REFRESH_NS);
+    timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              NANOSECONDS_PER_SECOND / (s->hz ? s->hz : 60));
 }
 
 static void sprd_dispc_realize(DeviceState *dev, Error **errp)
@@ -401,6 +428,11 @@ static void sprd_dispc_init(Object *obj)
     object_property_add_uint32_ptr(obj, "updates", &s->updates,
                                    OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "bad", &s->bad, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "resets", &s->resets,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "hz", &s->hz, OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "fault", &s->fault,
+                                   OBJ_PROP_FLAG_READWRITE);
 }
 
 static Property sprd_dispc_props[] = {
