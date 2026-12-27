@@ -670,6 +670,7 @@ static void j13g_init(MachineState *machine)
     qdev_connect_gpio_out(gpio, J13G_GPIO_LCD_RST,
                           qdev_get_gpio_in_named(dsi, "panel-reset", 0));
     dev = qdev_new(TYPE_SPRD_DISPC);
+    j13g_link("dispc", dev);
     qdev_prop_set_uint32(dev, "boot-fb", J13G_BOOT_FB);
     object_property_set_link(OBJECT(dev), "dsi", OBJECT(dsi), &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
