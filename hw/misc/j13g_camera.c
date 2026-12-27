@@ -242,7 +242,10 @@ static J13gCamSensorState *dcam_source(SprdDcamState *s)
         range = front ? 0x22 : 0x15;
         settle = front ? 9 : 17;
     }
-    if (!c->on) {
+    if (rd(SC8830_MMCKG_BASE + 0x2c) != 2 || getenv("J13G_CAM_DEAD")) {
+        /* 3 is 312 MHz from the modem's PLL: seen dead on a phone */
+        s->why = "interface has no clock";
+    } else if (!c->on) {
         s->why = "sensor does not send";
     } else if (sel != 0x0f && sel != 0x0c) {
         s->why = "no PHY selected";

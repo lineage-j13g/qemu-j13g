@@ -266,7 +266,9 @@ static void cp_at(SprdCpSipcState *s, uint32_t n)
     static const struct { const char *cmd, *answer; } at[] = {
         { "AT", "" }, { "ATE0", "" }, { "AT+CMEE=1", "" },
         { "AT+CGMR", "\r\nEmulated modem, no radio\r\n" },
-        { "AT+CPIN?", "\r\n+CPIN: READY\r\n" },
+        { "AT+CPIN?", NULL },       /* below */
+        { "AT+COPS=?", "\r\n+COPS: (1,\"One\",\"1\",\"00101\",2),"
+                       "(3,\"Two\",\"2\",\"00102\",2)\r\n" },
         { "AT+CSQ", "\r\n+CSQ: 21,99\r\n" },
         { "AT+CREG?", "\r\n+CREG: 0,1\r\n" },
         { "AT+COPS?", "\r\n+COPS: 0,2,\"00101\",2\r\n" },
@@ -290,8 +292,12 @@ static void cp_at(SprdCpSipcState *s, uint32_t n)
     }
     for (int i = 0; i < ARRAY_SIZE(at); i++) {
         if (!strcmp(l, at[i].cmd)) {
-            cp_pipe_out(s, CH_TTY, n, (const uint8_t *)at[i].answer,
-                        strlen(at[i].answer));
+            /* J13G_SIM="PH-NET PIN": a phone locked to another network */
+            g_autofree char *sim = g_strdup_printf("\r\n+CPIN: %s\r\n",
+                                                   getenv("J13G_SIM") ?: "READY");
+            const char *answer = at[i].answer ?: sim;
+
+            cp_pipe_out(s, CH_TTY, n, (const uint8_t *)answer, strlen(answer));
             end = "\r\nOK\r\n";
         }
     }

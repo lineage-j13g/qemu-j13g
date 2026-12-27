@@ -162,6 +162,8 @@ static void j13g_ds_poll(void *opaque)
         }
         if ((j13g_reg(0x402b0000) & 0x03000000) == 0x01000000 &&
             (j13g_reg(0x402b0004) & 0x03000000) == 0x01000000 &&
+            /* seen on a phone: with the DMA controller on, nothing goes off */
+            !(j13g_reg(SC8830_AHB_BASE) & (1 << 5)) &&
             !(j13g_reg(0x402b00e8) & 1) && (j13g_reg(0x402b0064) & 1) &&
             !sprd_intc_pending(j13g_intc)) {
             if (j13g_reg(0x402b006c) & 0x01000000) {
