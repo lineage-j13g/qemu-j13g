@@ -273,6 +273,14 @@ bool sprd_gpu_powered(void)
            (glb_aon->regs[0] & (1u << 27));
 }
 
+static uint32_t gpu_power_cuts;
+
+/* how often the GPU has lost its power, and with it its registers */
+uint32_t sprd_gpu_power_cuts(void)
+{
+    return gpu_power_cuts;
+}
+
 static void sprd_gpuapb_check(SprdRegsState *s)
 {
     if (s->kind && !strcmp(s->kind, "gpuapb") && !sprd_gpu_powered()) {
@@ -401,6 +409,10 @@ static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
             }
         }
         return;
+    }
+    if (s == glb_pmu && off == 0x20 && (val & PMU_PD_FORCE_SHUTDOWN) &&
+        !(s->regs[off >> 2] & PMU_PD_FORCE_SHUTDOWN)) {
+        gpu_power_cuts++;
     }
     s->regs[off >> 2] = val;
 }

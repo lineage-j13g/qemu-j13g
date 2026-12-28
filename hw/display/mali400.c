@@ -8,7 +8,10 @@
  * takes 1 ms, during which the addresses it was given are looked up through
  * the MMU's page tables, and a PP job fills its 32-bit colour buffers with the
  * clear colour.  A missing page raises the MMU's page fault and the job stops
- * there.  An access while the GPU's power domain or bus clock is off, which
+ * there.  A GP job can be told ("heap-need") how much memory its polygon lists
+ * take: it stops with "out of memory" until it has got that much.  Losing the
+ * power domain loses all registers, and the cores behind the PMU are off until
+ * they are switched on.  An access while the GPU's power domain or bus clock is off, which
  * hangs a phone, is reported and counted.  Layout (SC7727S, base 0x60000000):
  *   +0x0000 GP       +0x1000 L2 cache   +0x2000 PMU
  *   +0x3000 GP MMU   +0x4000 PP0 MMU    +0x8000 PP0 (mgmt at +0x1000)
@@ -39,12 +42,14 @@
 #define GP_VERSION          0x6c
 #define GP_CMD_START_VS     (1u << 0)
 #define GP_CMD_START_PLBU   (1u << 1)
+#define GP_CMD_UPDATE_ALLOC (1u << 4)
 #define GP_CMD_RESET        (1u << 5)
 #define GP_CMD_FORCE_HANG   (1u << 6)
 #define GP_CMD_STOP_BUS     (1u << 9)
 #define GP_CMD_SOFT_RESET   (1u << 10)
 #define GP_IRQ_VS_END       (1u << 0)
 #define GP_IRQ_PLBU_END     (1u << 1)
+#define GP_IRQ_OUT_OF_MEM   (1u << 2)
 #define GP_IRQ_FORCE_HANG   (1u << 6)
 #define GP_IRQ_BUS_STOPPED  (1u << 12)
 #define GP_IRQ_RESET_DONE   (1u << 19)
@@ -132,6 +137,9 @@ struct Mali400State {
     QEMUTimer *gp_timer, *pp_timer;
     uint32_t gp_cmd;
     uint32_t off_errors, jobs, faults;
+    uint32_t power_cuts, core_errors;
+    uint32_t heap_need, heap_have, heap_grown;
+    bool heap_wait;
     uint32_t hang, stray;   /* jobs to come that never end / miss their page */
 };
 
@@ -231,6 +239,12 @@ static void mali_gp_done(void *opaque)
     if (mali_job_hangs(s)) {
         return;
     }
+    if ((s->gp_cmd & 2) && s->heap_have < s->heap_need) {
+        s->heap_wait = true;
+        s->gp_raw |= GP_IRQ_OUT_OF_MEM;
+        mali_update_irq(s);
+        return;
+    }
     /* command lists: VS at 0x00-0x04, PLBU at 0x08-0x0c */
     for (int i = 0; i < 2; i++) {
         if (s->gp_cmd & (1u << i)) {
@@ -309,8 +323,60 @@ static void mali_pp_done(void *opaque)
     mali_update_irq(s);
 }
 
+static void mali_reset(DeviceState *dev);
+
+/* PLBU_ALLOC_START and _END hold (more) memory for the polygon lists */
+static void mali_gp_heap(Mali400State *s)
+{
+    hwaddr pa;
+
+    if (!(s->gp_status & 8)) {
+        s->heap_have = 0;
+    }
+    for (uint32_t va = s->gp[4]; va < s->gp[5]; va += 0x1000) {
+        if (!mali_translate(s, 0, va, &pa)) {
+            return;
+        }
+    }
+    s->heap_have += s->gp[5] - s->gp[4];
+    if (s->heap_wait) {
+        s->heap_wait = false;
+        s->heap_grown++;
+        s->jobs--;      /* still the same one */
+        timer_mod(s->gp_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 100);
+    }
+}
+
+static void mali_check_core(Mali400State *s, hwaddr off)
+{
+    uint32_t core = 0;
+
+    if (off < BLK_L2 || (off >= BLK_GPMMU && off < BLK_PPMMU)) {
+        core = 1;
+    } else if (off < BLK_PMU) {
+        core = 2;
+    } else if (off >= BLK_PPMMU) {
+        core = 4;
+    }
+    if (s->pmu_status & core) {
+        s->core_errors++;
+        error_report("j13g gpu: access to 0x%x while that core is off",
+                     (unsigned)off);
+    }
+}
+
 static void mali_check_power(Mali400State *s, hwaddr off)
 {
+    if (s->power_cuts != sprd_gpu_power_cuts()) {
+        s->power_cuts = sprd_gpu_power_cuts();
+        if (timer_pending(s->gp_timer) || timer_pending(s->pp_timer)) {
+            error_report("j13g gpu: power cut during a job");
+            s->off_errors++;
+        }
+        mali_reset(DEVICE(s));
+        s->pmu_status = 7;
+    }
+    mali_check_core(s, off);
     if (!sprd_gpu_powered()) {
         s->off_errors++;
         error_report("j13g gpu: access to 0x%x without power", (unsigned)off);
@@ -377,6 +443,7 @@ static void mali_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         case GP_CMD:
             if (val & (GP_CMD_RESET | GP_CMD_SOFT_RESET)) {
                 timer_del(s->gp_timer);
+                s->heap_wait = false;
                 s->gp_status = 0;
                 s->gp_raw |= GP_IRQ_RESET_DONE;
             }
@@ -386,6 +453,9 @@ static void mali_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             }
             if (val & GP_CMD_FORCE_HANG) {
                 s->gp_raw |= GP_IRQ_FORCE_HANG;
+            }
+            if (val & GP_CMD_UPDATE_ALLOC) {
+                mali_gp_heap(s);
             }
             if (val & (GP_CMD_START_VS | GP_CMD_START_PLBU)) {
                 s->gp_cmd = val & 3;
@@ -502,6 +572,14 @@ static void mali_init(Object *obj)
     s->gp_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, mali_gp_done, s);
     s->pp_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, mali_pp_done, s);
     object_property_add_uint32_ptr(obj, "off-errors", &s->off_errors,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "core-errors", &s->core_errors,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "power-cuts", &s->power_cuts,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "heap-need", &s->heap_need,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "heap-grown", &s->heap_grown,
                                    OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "jobs", &s->jobs, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "faults", &s->faults,

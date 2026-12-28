@@ -129,6 +129,11 @@ static void j13g_i2c_regs_off(void *opaque, int n, int level)
     J13G_I2C_REGS(opaque)->off = level;
 }
 
+uint8_t j13g_i2c_regs_peek(Object *obj, uint8_t reg)
+{
+    return J13G_I2C_REGS(obj)->regs[reg];
+}
+
 /* "poke": 0xRRVV sets register RR to VV, for tests */
 static void j13g_i2c_regs_poke(Object *obj, Visitor *v, const char *name,
                                void *opaque, Error **errp)

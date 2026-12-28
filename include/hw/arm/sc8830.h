@@ -122,6 +122,8 @@ void sprd_dvfs_note(int what, uint32_t val);
 
 /* the GPU's power domain and bus clock are on; without them a phone hangs */
 bool sprd_gpu_powered(void);
+uint8_t j13g_i2c_regs_peek(Object *obj, uint8_t reg);
+uint32_t sprd_gpu_power_cuts(void);
 
 /* QOM type names */
 #define TYPE_SPRD_UART      "sprd-uart"

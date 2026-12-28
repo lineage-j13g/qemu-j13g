@@ -6,6 +6,11 @@
  * bars in reverse.  They only arrive if power, clocks, PHY and lanes are set
  * up as the sensor's mode needs; "why" says what is missing.
  *
+ * The back camera's sensor controls its exposure and moves its lens.  "light"
+ * is that of the scene, to which the phone's own lamp adds; "subject" is the
+ * lens position at which it is sharp, beyond 1023 never.  The first picture
+ * of a large mode leaves a note in "photo": how it was exposed and focused.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -41,12 +46,85 @@ struct J13gCamSensorState {
     int n;
     uint8_t buf[4];
     uint16_t last;
+    uint16_t param, value;      /* of the lens; of a register being read */
+    bool locked, near_range, sharp, done, noted;
+    int64_t busy_until;         /* the lens moves */
+    bool searching;
+    uint32_t window[4];
+    uint32_t gain, light, subject, lens, searches;
+    char *photo;
 };
+
+static int64_t now_ms(void)
+{
+    return qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+}
+
+static bool sensor_lamp(void)
+{
+    Object *chg = object_property_get_link(qdev_get_machine(), "charger", NULL);
+
+    return chg && (j13g_i2c_regs_peek(chg, 0x0f) & 3) == 1 &&
+           j13g_i2c_regs_peek(chg, 0x12) & 0x1f;
+}
+
+/* 0 is black, 100 what the sensor aims at */
+static int sensor_level(J13gCamSensorState *s)
+{
+    return MIN(255u, (s->light + (sensor_lamp() ? 40 : 0)) * s->gain / 16);
+}
+
+/* once for every picture */
+static void sensor_expose(J13gCamSensorState *s)
+{
+    uint32_t light = MAX(1u, s->light + (sensor_lamp() ? 40 : 0));
+    int want = MIN(200u, MAX(1u, 1600 / light));
+
+    if (!s->locked) {
+        int step = (want - (int)s->gain) / 2;
+
+        s->gain += step ? step : want - (int)s->gain;
+    }
+}
+
+static void sensor_lens_update(J13gCamSensorState *s)
+{
+    if (!s->searching || now_ms() < s->busy_until) {
+        return;
+    }
+    s->searching = false;
+    s->done = true;
+    s->searches++;
+    s->sharp = s->subject < 1024 && sensor_level(s) > 30 &&
+               (s->param == 0x0400 || s->near_range || s->subject < 800);
+    s->lens = s->sharp ? s->subject : 0;
+}
+
+static void sensor_lens(J13gCamSensorState *s, uint16_t cmd)
+{
+    sensor_lens_update(s);
+    if (cmd == 0x0200) {
+        s->lens = 0;
+        s->busy_until = now_ms() + 80;
+    } else if (cmd == 0xaf10) {
+        if (now_ms() < s->busy_until) {
+            error_report("j13g camera: focus started while the lens moves");
+        }
+        s->searching = true;
+        s->done = s->sharp = false;
+        s->busy_until = now_ms() + 600;
+    }
+}
 
 static void sensor_reset(J13gCamSensorState *s)
 {
     s->page = s->w = s->h = 0;
     s->on = false;
+    s->locked = s->near_range = s->sharp = s->done = s->searching = false;
+    s->busy_until = 0;
+    s->gain = 16;
+    s->lens = 0;
+    memset(s->window, 0, sizeof(s->window));
 }
 
 static const char *sensor_dead(J13gCamSensorState *s)
@@ -105,10 +183,23 @@ static void sensor_set(J13gCamSensorState *s)
             s->unknown++;
         } else if (s->page == 0x4000 && reg == 0x0100) {
             s->on = v & 1;
+            s->noted = false;
         } else if (s->page == 0x4000 && reg == 0x034c) {
             s->w = v;
         } else if (s->page == 0x4000 && reg == 0x034e) {
             s->h = v;
+        } else if (s->page == 0x4000 && reg == 0x3824) {
+            s->param = bswap16(v);
+        } else if (s->page == 0x4000 && reg == 0x3826) {
+            sensor_lens(s, bswap16(v));
+        } else if (s->page == 0x2000 && reg == 0x02e0) {
+            s->locked = bswap16(v) == 0x4541;
+        } else if (s->page == 0x2000 && reg == 0x2c0a) {
+            s->near_range = bswap16(v) == 0x0008;
+        } else if (s->page == 0x2000 && reg == 0x05d4) {
+            s->done = s->sharp = false;
+        } else if (s->page == 0x2000 && reg >= 0x07c4 && reg <= 0x07ca) {
+            s->window[(reg - 0x07c4) / 2] = v;  /* sent low byte first */
         }
     }
 }
@@ -117,6 +208,25 @@ static int sensor_event(I2CSlave *i2c, enum i2c_event event)
 {
     J13gCamSensorState *s = J13G_CAM_SENSOR(i2c);
 
+    if (event == I2C_START_RECV && !s->front && s->n == 2) {
+        uint16_t reg = s->buf[0] << 8 | s->buf[1];
+
+        sensor_lens_update(s);
+        s->value = 0;
+        if (s->page == 0x4000 && reg == 0x484c) {
+            s->value = now_ms() < s->busy_until ? 0x8000 : 0;
+        } else if (s->page == 0x2000 && reg == 0x05d4) {
+            s->value = s->done << 8 | s->sharp << 9;
+        } else if (s->page == 0x2000 && reg == 0x02ec) {
+            s->value = s->gain << 8;
+        } else if (s->page == 0x2000 && reg == 0x1272) {
+            s->value = 0x3217;
+        } else if (s->page == 0x2000 && (reg == 0x062a || reg == 0x062c)) {
+            s->value = 0xd200;
+        } else {
+            error_report("j13g camera: reading %#x on page %#x", reg, s->page);
+        }
+    }
     if (event == I2C_START_SEND || event == I2C_START_RECV) {
         s->n = 0;
         return sensor_dead(s) ? -1 : 0;
@@ -139,7 +249,15 @@ static uint8_t sensor_recv(I2CSlave *i2c)
 {
     J13gCamSensorState *s = J13G_CAM_SENSOR(i2c);
 
-    return s->front && s->buf[0] == 4 ? 0xb4 : 0;
+    if (!s->front) {
+        return s->n++ ? s->value : s->value >> 8;
+    }
+    return s->buf[0] == 4 ? 0xb4 : 0;
+}
+
+static char *sensor_get_photo(Object *obj, Error **errp)
+{
+    return g_strdup(J13G_CAM_SENSOR(obj)->photo);
 }
 
 static void sensor_init(Object *obj)
@@ -147,6 +265,19 @@ static void sensor_init(Object *obj)
     J13gCamSensorState *s = J13G_CAM_SENSOR(obj);
 
     qdev_init_gpio_in(DEVICE(obj), sensor_pin, 3);
+    s->light = 60;
+    s->subject = 300;
+    s->gain = 16;
+    s->photo = g_strdup("");
+    object_property_add_uint32_ptr(obj, "light", &s->light,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "subject", &s->subject,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "gain", &s->gain, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "lens", &s->lens, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "searches", &s->searches,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_str(obj, "photo", sensor_get_photo, NULL);
     object_property_add_uint32_ptr(obj, "writes", &s->writes,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "unknown", &s->unknown,
@@ -265,6 +396,19 @@ static J13gCamSensorState *dcam_source(SprdDcamState *s)
     return s->why ? NULL : c;
 }
 
+static void dcam_note(J13gCamSensorState *c)
+{
+    sensor_lens_update(c);
+    g_free(c->photo);
+    c->photo = g_strdup_printf("level=%d gain=%u lamp=%d locked=%d lens=%u "
+                               "sharp=%d window=%u,%u,%u,%u",
+                               sensor_level(c), c->gain, sensor_lamp(),
+                               c->locked, c->lens,
+                               ABS((int)c->lens - (int)c->subject) < 20,
+                               c->window[0], c->window[1], c->window[2],
+                               c->window[3]);
+}
+
 static void dcam_picture(SprdDcamState *s, bool front)
 {
     static const uint8_t bars[8][3] = {
@@ -273,6 +417,7 @@ static void dcam_picture(SprdDcamState *s, bool front)
     };
     uint32_t w = R(0x2c) & 0xffff, h = R(0x2c) >> 16;
     g_autofree uint8_t *line = g_malloc(w), *uv = g_malloc(w);
+    int level = front ? 100 : sensor_level(s->back);
     uint32_t side = w / 16, x0 = (s->count * side) % (w - side);
 
     for (uint32_t y = 0; y < h; y++) {
@@ -281,7 +426,7 @@ static void dcam_picture(SprdDcamState *s, bool front)
             bool sq = y >= h / 2 && y < h / 2 + side && x >= x0 &&
                       x < x0 + side;
 
-            line[x] = sq ? 255 : b[0];
+            line[x] = MIN(255, (sq ? 255 : b[0]) * level / 100);
             uv[x] = sq ? 128 : b[1 + (x & 1)];
         }
         address_space_write(&address_space_memory, s->addr[0] + y * w,
@@ -326,6 +471,13 @@ static void dcam_tick(void *opaque)
             s->sts |= 1 << 9;
         } else {
             dcam_picture(s, c->front);
+            if (!c->front) {
+                if (big && !c->noted) {
+                    c->noted = true;
+                    dcam_note(c);
+                }
+                sensor_expose(c);
+            }
             s->pictures++;
             s->sts |= 1 << 8;
         }
