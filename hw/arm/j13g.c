@@ -329,6 +329,7 @@ static void j13g_sdhci(hwaddr base, DeviceState *gic, int irq, int unit,
 #define J13G_GPIO_HW_REV2       166     /* HW_REV1 is 169, HW_REV0 170 */
 #define J13G_GPIO_FLIP          167     /* DETECT_FLIPCOVER, hall IC U504 */
 #define J13G_GPIO_EAR_DET       237     /* low with a plug in the socket */
+#define J13G_GPIO_EAR_KEY       239     /* low while a headset button is down */
 #define J13G_GPIO_PANEL_ESD     236     /* gen-panel-esd-gpio, active high */
 
 static I2CSlave *j13g_i2c_regs(I2CBus *bus, uint8_t addr, const char *init,
@@ -647,6 +648,8 @@ static void j13g_init(MachineState *machine)
                           qdev_get_gpio_in(gpio, J13G_GPIO_FLIP));
     qdev_connect_gpio_out(dev, J13G_KEY_PLUG,
                           qdev_get_gpio_in(gpio, J13G_GPIO_EAR_DET));
+    qdev_connect_gpio_out(dev, J13G_KEY_HOOK,
+                          qdev_get_gpio_in(gpio, J13G_GPIO_EAR_KEY));
     qdev_realize_and_unref(dev, NULL, &error_fatal);
 
     j13g_cameras(gic, gpio, j13g_i2c(gic, gpio, adi));

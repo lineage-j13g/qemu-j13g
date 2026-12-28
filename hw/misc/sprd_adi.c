@@ -129,6 +129,7 @@ struct SprdAdiState {
 
     /* battery; tests change these with qom-set */
     uint16_t adc_thm;       /* thermistor reading, ADC channel 1 */
+    uint16_t adc_headmic;   /* headset microphone, ADC channel 20 */
     uint16_t fgu_volt;      /* fuel gauge voltage reading */
     uint16_t fgu_curt;      /* fuel gauge current reading, 8192 is zero */
     bool chg_stop;          /* the charger is held off: the phone discharges */
@@ -303,6 +304,22 @@ static void sprd_wdg_update(SprdAdiState *s)
     }
 }
 
+/* the microphone contact, if the codec powers it and connects the ADC to it */
+static uint16_t sprd_headmic(SprdAdiState *s)
+{
+    uint16_t pmu0 = s->ana[0x600 >> 2], pmu1 = s->ana[0x604 >> 2];
+    uint16_t hdt0 = s->ana[0x668 >> 2];
+
+    if ((s->ana[0x800 >> 2] & 0x30) != 0x30 ||  /* AUD, HDT */
+        (pmu0 & 0x2c0) != 0x280 ||              /* VB, bias, not asleep */
+        (pmu1 & 0xe001) != 0xe001 ||            /* BG, IBIAS, VCM, HDT */
+        (hdt0 & 0xf880) != 0x8800 ||            /* HEADMIC to the ADC */
+        !(s->ana[ANA_ADC_CH_CFG >> 2] & 0x20)) {
+        return 0;
+    }
+    return s->adc_headmic;
+}
+
 static uint16_t sprd_ana_read(SprdAdiState *s, uint32_t off)
 {
     int64_t secs;
@@ -322,6 +339,7 @@ static uint16_t sprd_ana_read(SprdAdiState *s, uint32_t off)
         case 1:  return s->adc_thm; /* BAT_THM */
         case 2:  return 0x0580; /* THM_XO */
         case 3:  return 0x0610; /* AP_THM */
+        case 20: return sprd_headmic(s);
         default: return 0x0700; /* mid-scale (~3.8 V on VBATSENSE) */
         }
     case ANA_EFS_DATA:
@@ -584,6 +602,8 @@ static void sprd_adi_init(Object *obj)
     s->fgu_curt = 0x240b;
     s->fgu_user = 0xffff;
     object_property_add_uint16_ptr(obj, "adc-thm", &s->adc_thm,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint16_ptr(obj, "adc-headmic", &s->adc_headmic,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint16_ptr(obj, "fgu-volt", &s->fgu_volt,
                                    OBJ_PROP_FLAG_READWRITE);

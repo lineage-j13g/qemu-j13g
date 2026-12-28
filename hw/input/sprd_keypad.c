@@ -186,6 +186,9 @@ static void j13g_keys_event(DeviceState *dev, QemuConsole *src,
     case Q_KEY_CODE_F11:
         qemu_set_irq(s->line[J13G_KEY_PLUG], !down);
         break;
+    case Q_KEY_CODE_F10:        /* which button: "adc-headmic" of the PMIC */
+        qemu_set_irq(s->line[J13G_KEY_HOOK], !down);
+        break;
     default:
         break;
     }

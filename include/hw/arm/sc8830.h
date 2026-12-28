@@ -154,7 +154,8 @@ void j13g_mcu_pause(uint32_t val);
 /* output lines of j13g-keys */
 enum {
     J13G_KEY_HOME, J13G_KEY_VOLUP, J13G_KEY_VOLDOWN, J13G_KEY_POWER,
-    J13G_KEY_FLIP, J13G_KEY_PLUG, J13G_KEY_COUNT
+    J13G_KEY_FLIP, J13G_KEY_PLUG, J13G_KEY_HOOK,
+    J13G_KEY_COUNT
 };
 
 #include "hw/qdev-core.h"
