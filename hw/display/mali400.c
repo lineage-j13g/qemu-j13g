@@ -224,6 +224,10 @@ static bool mali_translate(Mali400State *s, int n, uint32_t va, hwaddr *pa)
 static bool mali_job_hangs(Mali400State *s)
 {
     s->jobs++;
+    if (!sprd_gpu_clocked()) {
+        error_report("j13g gpu: job without a clock");
+        return true;
+    }
     if (s->hang) {
         s->hang--;
         return true;

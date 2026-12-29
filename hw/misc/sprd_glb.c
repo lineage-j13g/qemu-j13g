@@ -273,6 +273,19 @@ bool sprd_gpu_powered(void)
            (glb_aon->regs[0] & (1u << 27));
 }
 
+/*
+ * The GPU's clock selector.  208 and 312 MHz come from the modem's CPLL and
+ * 460.8 MHz from its WPLL, which nobody starts here: no clock at all.
+ */
+static SprdRegsState *glb_gpu;
+
+bool sprd_gpu_clocked(void)
+{
+    uint32_t sel = glb_gpu ? glb_gpu->regs[4 >> 2] & 7 : 0;
+
+    return sel == 0 || sel == 2 || sel == 3 || sel == 5;
+}
+
 static uint32_t gpu_power_cuts;
 
 /* how often the GPU has lost its power, and with it its registers */
@@ -283,6 +296,9 @@ uint32_t sprd_gpu_power_cuts(void)
 
 static void sprd_gpuapb_check(SprdRegsState *s)
 {
+    if (s->kind && !strcmp(s->kind, "gpuapb")) {
+        glb_gpu = s;
+    }
     if (s->kind && !strcmp(s->kind, "gpuapb") && !sprd_gpu_powered()) {
         dvfs.gpu_errors++;
         error_report("j13g gpu: clock selector used without power");
