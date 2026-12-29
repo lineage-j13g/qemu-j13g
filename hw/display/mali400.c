@@ -140,6 +140,7 @@ struct Mali400State {
     uint32_t power_cuts, core_errors;
     uint32_t heap_need, heap_have, heap_grown;
     bool heap_wait;
+    uint32_t paint;         /* this colour instead of what is asked for */
     uint32_t hang, stray;   /* jobs to come that never end / miss their page */
 };
 
@@ -294,6 +295,9 @@ static void mali_pp_done(void *opaque)
         /* colour buffers only, in one of the 32-bit formats */
         if (wb[0] != 2 || wb[2] != 0x03) {
             continue;
+        }
+        if (s->paint) {
+            color = s->paint;
         }
         /* the clear colour is R,G,B,A in memory, the format B,G,R,A */
         if (!(wb[6] & 4)) {
@@ -585,6 +589,8 @@ static void mali_init(Object *obj)
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "heap-grown", &s->heap_grown,
                                    OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "paint", &s->paint,
+                                   OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "jobs", &s->jobs, OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "faults", &s->faults,
                                    OBJ_PROP_FLAG_READ);
