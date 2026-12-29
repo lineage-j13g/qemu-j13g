@@ -658,6 +658,8 @@ static void j13g_init(MachineState *machine)
     j13g_link("gpu", j13g_sysbus(TYPE_MALI400, SC8830_MALI_BASE, gic,
                                  SC8830_IRQ_GPU));
 
+    j13g_link("mm-iommu", j13g_sysbus(TYPE_SPRD_MM_IOMMU, SC8830_MMIOMMU_BASE,
+                                      gic, -1));
     j13g_link("vsp", j13g_sysbus(TYPE_SPRD_VSP, SC8830_VSP_BASE, gic,
                                  SC8830_IRQ_VSP));
 

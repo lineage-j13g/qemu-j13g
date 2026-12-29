@@ -7,6 +7,9 @@
  * clip comes out of tests/avc/clip.py in android_hardware_sprd_sc7727s-common.
  * All else becomes a gray picture, and counts in the property "undecoded".
  *
+ * As an encoder it only knows samples (I_PCM) and, where nothing has changed,
+ * skipped macroblocks.  The slice header comes from the driver.
+ *
  * Writing N to the last word (which the chip does not have) makes the "codec"
  * finish with status N, so that a test can see its interrupt arrive.
  *
@@ -35,6 +38,11 @@ struct SprdVspState {
     uint8_t *bits;
     uint32_t n_bits, pos;
     uint32_t shown, found;
+    /* writer for bits; "pos" counts here too */
+    GByteArray *out;
+    uint32_t hold, prevented;
+    bool flushed;
+    uint32_t encoded;
 };
 
 #define R(off) s->regs[(off) / 4]
@@ -124,8 +132,7 @@ static void vsp_open_stream(SprdVspState *s, uint32_t size)
         return;
     }
     data = g_malloc0(size + 4);
-    address_space_read(&address_space_memory, at + from,
-                       MEMTXATTRS_UNSPECIFIED, data, size - from);
+    sprd_mm_rw(at + from, data, size - from, false);
     size -= from;
     if (R(0x8004) & 0x40000000) {
         for (i = 0; i + 3 <= size; i++) {
@@ -161,17 +168,14 @@ static void copy_rows(hwaddr to, hwaddr a, hwaddr b, uint32_t stride, int rows)
     uint8_t x[16], y[16];
 
     for (; rows; rows--, to += stride, a += stride, b += stride) {
-        address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
-                           x, 16);
+        sprd_mm_rw(a, x, 16, false);
         if (b != a) {
-            address_space_read(&address_space_memory, b,
-                               MEMTXATTRS_UNSPECIFIED, y, 16);
+            sprd_mm_rw(b, y, 16, false);
             for (int i = 0; i < 16; i++) {
                 x[i] = (x[i] + y[i] + 1) >> 1;
             }
         }
-        address_space_write(&address_space_memory, to, MEMTXATTRS_UNSPECIFIED,
-                            x, 16);
+        sprd_mm_rw(to, x, 16, true);
     }
 }
 
@@ -186,15 +190,13 @@ static void put_pcm(SprdVspState *s, hwaddr luma, hwaddr chroma,
         for (i = 0; i < 16; i++) {
             row[i] = get_bits(s, 8);
         }
-        address_space_write(&address_space_memory, luma + r * stride,
-                            MEMTXATTRS_UNSPECIFIED, row, 16);
+        sprd_mm_rw(luma + r * stride, row, 16, true);
     }
     for (i = 0; i < 128; i++) {
         color[(i % 64) * 2 + i / 64] = get_bits(s, 8);
     }
     for (r = 0; r < 8; r++) {
-        address_space_write(&address_space_memory, chroma + r * stride,
-                            MEMTXATTRS_UNSPECIFIED, color + 16 * r, 16);
+        sprd_mm_rw(chroma + r * stride, color + 16 * r, 16, true);
     }
 }
 
@@ -255,8 +257,7 @@ static void vsp_decode(SprdVspState *s)
 
         memset(gray, 128, stride);
         for (uint32_t r = 0; r < h * 24; r++) {
-            address_space_write(&address_space_memory, y + r * stride,
-                                MEMTXATTRS_UNSPECIFIED, gray, stride);
+            sprd_mm_rw(y + r * stride, gray, stride, true);
         }
         s->undecoded++;
         mb = total;
@@ -267,6 +268,133 @@ static void vsp_decode(SprdVspState *s)
     s->sts |= mb == total - 1 ? 4 : 2;
     s->acc |= 4;
     s->jobs++;
+}
+
+static bool encoding(SprdVspState *s)
+{
+    return R(0x1020) & 0x10;
+}
+
+static void put_bits(SprdVspState *s, uint32_t v, unsigned n)
+{
+    while (n--) {
+        s->hold = s->hold << 1 | (v >> n & 1);
+        if (!(++s->pos & 7)) {
+            uint8_t b = s->hold;
+
+            g_byte_array_append(s->out, &b, 1);
+        }
+    }
+}
+
+static void put_ue(SprdVspState *s, uint32_t v)
+{
+    unsigned n = 0;
+
+    v++;
+    while (v >> (n + 1)) {
+        n++;
+    }
+    put_bits(s, 0, n);
+    put_bits(s, v, n + 1);
+}
+
+static void vsp_flush(SprdVspState *s)
+{
+    hwaddr at = (hwaddr)R(0x1060) << 3;
+    uint32_t zeros = 0, n = 0, i;
+    g_autofree uint8_t *raw = g_malloc(s->out->len * 3 / 2 + 8);
+
+    put_bits(s, 0, -s->pos & 7);
+    s->prevented = 0;
+    for (i = 0; i < s->out->len; i++) {
+        uint8_t b = s->out->data[i];
+
+        if (zeros == 2 && b <= 3) {
+            raw[n++] = 3;
+            s->prevented++;
+            zeros = 0;
+        }
+        raw[n++] = b;
+        zeros = b ? 0 : zeros + 1;
+    }
+    if (n > (R(0x8000) & 0x7fffffff)) {
+        vsp_bad(s, "the output does not fit");
+        n = R(0x8000) & 0x7fffffff;
+    }
+    sprd_mm_rw(at, raw, n, true);
+    s->flushed = true;
+}
+
+static void vsp_encode(SprdVspState *s)
+{
+    uint32_t w = R(0x1024) & 0xff, h = R(0x1024) >> 8 & 0xff, stride = w * 16;
+    uint32_t from = (R(0x1024) >> 16) << 3, total = w * h, skip = 0;
+    bool p = R(0x103c) & 1;
+    hwaddr y = (hwaddr)R(0x1820) << 3, uv = (hwaddr)R(0x1824) << 3;
+    hwaddr ry = (hwaddr)R(0x1800) << 3, ruv = (hwaddr)R(0x1804) << 3;
+    hwaddr oy = (hwaddr)R(0x1880) << 3, ouv = (hwaddr)R(0x1900) << 3;
+    uint32_t program = 0;
+
+    sprd_mm_rw((hwaddr)R(0x180c) << 3, &program, 4, false);
+    if (!total || total != (R(0x103c) >> 3 & 0x1fff) || from < stride - 15 ||
+        !y || !uv || ruv != ry + total * 256 || ry == oy || R(0x14) != 4 ||
+        R(0x1034) != 300 || R(0x1010) != 0x30828 || R(0x1044) != h - 1 ||
+        (R(0x103c) >> 25 & 0x3f) != (R(0x1040) >> 25 & 0x3f) || !program ||
+        s->pos < 48) {
+        g_autofree char *what = g_strdup_printf(
+                "encoding a picture that makes no sense: size %x type %x qp %x"
+                " end %x from %x %x to %x %x with %x %x program %x bus %x bits"
+                " %u", R(0x1024), R(0x103c), R(0x1040), R(0x1044), R(0x1820),
+                R(0x1824), R(0x1800), R(0x1804), R(0x1880), R(0x1900), program,
+                R(0x14), s->pos);
+
+        vsp_bad(s, what);
+        s->sts |= 0x10;
+        s->acc |= 4;
+        return;
+    }
+    for (uint32_t mb = 0; mb < total; mb++) {
+        uint8_t now[384], old[384];
+        uint32_t row = mb / w, col = mb % w * 16;
+
+        for (int r = 0; r < 24; r++) {
+            bool c = r > 15;
+            hwaddr at = (hwaddr)(c ? row * 8 + r - 16 : row * 16 + r);
+
+            sprd_mm_rw((c ? uv : y) + at * from + col, now + r * 16, 16,
+                       false);
+            sprd_mm_rw((c ? ouv : oy) + at * stride + col, old + r * 16, 16,
+                       false);
+            sprd_mm_rw((c ? ruv : ry) + at * stride + col, now + r * 16, 16,
+                       true);
+        }
+        if (p && !memcmp(now, old, sizeof(now))) {
+            skip++;
+            continue;
+        }
+        if (p) {
+            put_ue(s, skip);
+            skip = 0;
+        }
+        put_ue(s, p ? 30 : 25);
+        put_bits(s, 0, -s->pos & 7);
+        for (int i = 0; i < 256; i++) {
+            put_bits(s, now[i], 8);
+        }
+        for (int i = 0; i < 128; i++) {
+            put_bits(s, now[256 + (i % 64) * 2 + i / 64], 8);
+        }
+    }
+    if (skip) {
+        put_ue(s, skip);
+    }
+    put_bits(s, 1, 1);
+    R(0x100c) = 6;
+    s->sts |= 2;
+    s->acc |= 4;
+    s->jobs++;
+    s->encoded++;
 }
 
 static uint64_t vsp_read(void *opaque, hwaddr off, unsigned size)
@@ -289,9 +417,12 @@ static uint64_t vsp_read(void *opaque, hwaddr off, unsigned size)
     case 0x8014:
         return s->pos;
     case 0x8018:
-        return 0xc;                     /* neither is the reader */
+        /* neither is the reader */
+        return 0xc | (s->flushed ? 0x80000000 : 0);
     case 0x801c:
         return s->found;
+    case 0x802c:
+        return encoding(s) ? s->prevented : s->regs[off / 4];
     case 0x8020:
         return 1;
     default:
@@ -312,21 +443,45 @@ static void vsp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         break;
     case 0x1008:
         s->sts &= ~val;
+        if (encoding(s)) {
+            R(0x100c) &= ~val;
+        }
         break;
     case 0x1028:
         if (val & 1) {
-            vsp_decode(s);
+            if (encoding(s)) {
+                vsp_encode(s);
+            } else {
+                vsp_decode(s);
+            }
         }
         break;
     case 0x8000:
-        vsp_open_stream(s, val & 0x7fffffff);
+        s->regs[off / 4] = val;
+        if (!encoding(s)) {
+            vsp_open_stream(s, val & 0x7fffffff);
+        }
         break;
     case 0x8004:
         s->regs[off / 4] = val;
         s->found = 0;
         break;
+    case 0x800c:
+        if (encoding(s)) {
+            put_bits(s, val, R(0x8008) >> 24);
+        }
+        break;
     case 0x8008:
-        if (val >> 24) {
+        s->regs[off / 4] = val;
+        if (encoding(s)) {
+            if (val == 4) {
+                g_byte_array_set_size(s->out, 0);
+                s->pos = 0;
+                s->flushed = false;
+            } else if (val == 2) {
+                vsp_flush(s);
+            }
+        } else if (val >> 24) {
             uint32_t pos = s->pos;
 
             s->shown = get_bits(s, val >> 24);
@@ -361,6 +516,9 @@ static void vsp_init(Object *obj)
     object_property_add_uint32_ptr(obj, "errors", &s->errors,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "undecoded", &s->undecoded,
+                                   OBJ_PROP_FLAG_READ);
+    s->out = g_byte_array_new();
+    object_property_add_uint32_ptr(obj, "encoded", &s->encoded,
                                    OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "jobs", &s->jobs, OBJ_PROP_FLAG_READ);
 }

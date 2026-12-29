@@ -294,6 +294,14 @@ uint32_t sprd_gpu_power_cuts(void)
     return gpu_power_cuts;
 }
 
+static uint32_t mm_power_cuts;
+
+/* the same for the multimedia block */
+uint32_t sprd_mm_power_cuts(void)
+{
+    return mm_power_cuts;
+}
+
 static void sprd_gpuapb_check(SprdRegsState *s)
 {
     if (s->kind && !strcmp(s->kind, "gpuapb")) {
@@ -429,6 +437,10 @@ static void sprd_regs_write(void *opaque, hwaddr off, uint64_t val,
     if (s == glb_pmu && off == 0x20 && (val & PMU_PD_FORCE_SHUTDOWN) &&
         !(s->regs[off >> 2] & PMU_PD_FORCE_SHUTDOWN)) {
         gpu_power_cuts++;
+    }
+    if (s == glb_pmu && off == 0x1c && (val & PMU_PD_FORCE_SHUTDOWN) &&
+        !(s->regs[off >> 2] & PMU_PD_FORCE_SHUTDOWN)) {
+        mm_power_cuts++;
     }
     s->regs[off >> 2] = val;
 }

@@ -16,6 +16,8 @@
 #define HW_ARM_SC8830_H
 
 /* DDR */
+#include "exec/hwaddr.h"
+
 #define SC8830_DDR_BASE         0x80000000
 #define SC8830_DDR_SIZE_J13G    (512 * 1024 * 1024)
 
@@ -76,6 +78,7 @@
 #define SC8830_DCAM_BASE        0x60800000
 #define SC8830_VSP_BASE         0x60900000
 #define SC8830_MMAHB_BASE       0x60d00000
+#define SC8830_MMIOMMU_BASE     0x60f00000
 #define SC8830_MMCKG_BASE       0x60e00000
 
 /* AP APB */
@@ -125,6 +128,9 @@ bool sprd_gpu_powered(void);
 bool sprd_gpu_clocked(void);
 uint8_t j13g_i2c_regs_peek(Object *obj, uint8_t reg);
 uint32_t sprd_gpu_power_cuts(void);
+uint32_t sprd_mm_power_cuts(void);
+/* memory as codec and camera see it: hw/misc/sprd_mm_iommu.c */
+void sprd_mm_rw(hwaddr a, void *buf, size_t len, bool write);
 
 /* QOM type names */
 #define TYPE_SPRD_UART      "sprd-uart"
@@ -146,6 +152,7 @@ void j13g_mcu_pause(uint32_t val);
 #define TYPE_J13G_I2C_REGS  "j13g-i2c-regs"
 #define TYPE_ZINITIX_BT432  "zinitix-bt432"
 #define TYPE_SPRD_VSP           "sprd-vsp"
+#define TYPE_SPRD_MM_IOMMU      "sprd-mm-iommu"
 #define TYPE_SPRD_DCAM          "sprd-dcam"
 #define TYPE_J13G_CAM_SENSOR    "j13g-camera-sensor"
 #define TYPE_MALI400        "mali400-mp1"

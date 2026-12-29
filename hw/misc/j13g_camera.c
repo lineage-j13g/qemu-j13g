@@ -429,10 +429,8 @@ static void dcam_picture(SprdDcamState *s, bool front)
             line[x] = MIN(255, (sq ? 255 : b[0]) * level / 100);
             uv[x] = sq ? 128 : b[1 + (x & 1)];
         }
-        address_space_write(&address_space_memory, s->addr[0] + y * w,
-                            MEMTXATTRS_UNSPECIFIED, line, w);
-        address_space_write(&address_space_memory, s->addr[1] + y * w,
-                            MEMTXATTRS_UNSPECIFIED, uv, w);
+        sprd_mm_rw(s->addr[0] + y * w, line, w, true);
+        sprd_mm_rw(s->addr[1] + y * w, uv, w, true);
     }
 }
 
@@ -499,7 +497,7 @@ static void dcam_tick(void *opaque)
                 s->addr[1] = R(0x60);
                 R(4) &= ~(1 << 13);
             }
-            if (s->addr[0] < SC8830_DDR_BASE || s->addr[1] < SC8830_DDR_BASE) {
+            if (!s->addr[0] || !s->addr[1]) {
                 s->errors++;
                 error_report("j13g dcam: no buffer");
             } else {
